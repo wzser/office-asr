@@ -27,6 +27,9 @@ SETTING_FLAGS = [
     ("silence_limit_sec", float, "连续静音多久封包（秒）"),
     ("min_speech_sec", float, "短于多久的杂音丢弃（秒）"),
     ("vad_threshold", float, "人声置信度阈值"),
+    ("hotwords", str, "热词列表，空格分隔（公司名、产品名、术语）"),
+    ("hotwords_file", str, "热词文件，每行一个热词"),
+    ("terms_file", str, "术语规整表文件（每行“原词 => 目标词”）"),
     ("log_level", str, "日志级别：DEBUG / INFO / WARNING"),
     ("log_file", str, "日志文件路径（留空只输出到终端）"),
 ]
@@ -39,6 +42,8 @@ def _add_common(p):
                          default=None, help=help_text)
     p.add_argument("--no-transcribe", dest="transcribe", action="store_false",
                    default=None, help="只归档音频，不请求转写（弱机器或离线录音用）")
+    p.add_argument("--no-normalize", dest="normalize", action="store_false",
+                   default=None, help="关闭写入前的文本规整（保留模型原始输出）")
 
 
 def _settings(args):

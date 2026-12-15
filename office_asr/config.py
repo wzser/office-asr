@@ -31,9 +31,13 @@ class Settings:
     chunk_samples: int = 512       # VAD 每帧采样点数（16k 下 32ms）
     vad_threshold: float = 0.5     # 人声置信度阈值，底噪大可调到 0.6
     pre_roll_chunks: int = 16      # 开口前保留约 0.5s，防吞字
-    silence_limit_sec: float = 8.0  # 连续静音超过这么久就封包
+    # 这两个默认值按 AMI 会议语料（12 场、6.89 小时）实测定的：8 秒静音 + 180 秒强切时
+    # 有 54.5% 的切点落在人声中间（把话劈开），改成 3 秒 + 600 秒后降到 0.5%。
+    # AMI 的静音中位数 1.19s、P90 4.06s，3 秒仍远高于正常话轮间隔
+    # （Stivers 等 2009，PNAS：跨 10 种语言约 200ms）。
+    silence_limit_sec: float = 3.0  # 连续静音超过这么久就封包
     min_speech_sec: float = 1.5    # 短于这么久的杂音直接丢弃
-    max_segment_sec: float = 180.0  # 单段最长时长，到点强制切片
+    max_segment_sec: float = 600.0  # 单段最长时长，到点强制切片
     # ---- 归档
     archive_root: str = "archive_data"
     room_id: str = "office"
@@ -56,6 +60,11 @@ class Settings:
     diar_merge_cos: float = 0.80
     diar_min_size: int = 3
     diar_max_spks: int = 15
+    # ---- 热词与文本规整
+    hotwords: str = ""             # 空格分隔的热词（公司名、产品名、术语）
+    hotwords_file: str = ""        # 热词文件：每行一个热词（# 之后是注释）
+    normalize: bool = True         # 写入前做文本规整（中英补空格 + 术语表）
+    terms_file: str = "office_asr_terms.txt"   # 术语规整表：每行 “原词 => 目标词”
     # ---- 日志
     log_level: str = "INFO"
     log_file: str = ""

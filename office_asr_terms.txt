@@ -1,0 +1,22 @@
+# office-asr 术语规整表
+# 每行一条：原词 => 目标词
+#   - 原词只含英文/数字时，按“整词”匹配且不区分大小写（ok 不会命中 book）
+#   - 原词含中文时，按子串匹配
+#   - 规则按原词长度从长到短生效；改完要重启 office-asr serve 才生效
+#   - 想彻底关掉规整：office-asr serve --no-normalize
+
+ok => OK
+api => API
+app => APP
+ui => UI
+ai => AI
+url => URL
+http => HTTP
+https => HTTPS
+pdf => PDF
+cpu => CPU
+gpu => GPU
+id => ID
+okr => OKR
+kpi => KPI
+wifi => WiFi

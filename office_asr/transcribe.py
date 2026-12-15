@@ -1,8 +1,11 @@
 # 转写管线：FunASR（VAD + ASR + 标点 + 声纹）+ 阈值聚类 + 声纹库。
 import logging
 import platform
+from pathlib import Path
 
 import numpy as np
+
+from .normalize import TextNormalizer, load_terms
 
 log = logging.getLogger(__name__)
 
@@ -61,6 +64,38 @@ class Transcriber:
         log.info("声纹库：%s，已有 %d 个说话人",
                  settings.bank_path or "已关闭",
                  len(self.bank.speakers) if self.bank else 0)
+        self.hotwords = self._load_hotwords(settings)
+        self.normalizer = (TextNormalizer(load_terms(settings.terms_file))
+                           if settings.normalize else None)
+        log.info("热词：%s", self.hotwords or "未设置")
+        log.info("文本规整：%s", "已关闭" if self.normalizer is None else "已开启")
+
+    @staticmethod
+    def _load_hotwords(settings):
+        """把内联热词和热词文件合成 FunASR 要的空格分隔字符串（必须传字符串，传列表会报错）。"""
+        words = []
+        if settings.hotwords:
+            words.extend(settings.hotwords.split())
+        if settings.hotwords_file:
+            p = Path(settings.hotwords_file).expanduser()
+            if p.is_file():
+                for line in p.read_text(encoding="utf-8").splitlines():
+                    line = line.split("#", 1)[0].strip()
+                    if line:
+                        words.extend(line.split())
+            else:
+                log.warning("热词文件 %s 不存在，已忽略", p)
+        seen, out = set(), []
+        for w in words:
+            if w not in seen:
+                seen.add(w)
+                out.append(w)
+        s = " ".join(out)
+        if not s:
+            return ""
+        # FunASR 用“字符串是否以 .txt 结尾”判断是不是文件路径；热词恰好以 .txt 结尾时
+        # 会被整个当成路径而直接放弃，补一个尾空格避开这个分支。
+        return s + " " if s.endswith(".txt") else s
 
     def _stable_ids(self, sentences, centers):
         """把片段内的簇编号映射成跨片段稳定的说话人编号。"""
@@ -80,9 +115,11 @@ class Transcriber:
         return {i: ids[i] for i in range(len(ids))}
 
     def transcribe(self, path):
-        res = self.model.generate(
-            input=str(path), batch_size_s=300,
-            return_spk_res=True, return_spk_center=True, disable_pbar=True)
+        kwargs = dict(input=str(path), batch_size_s=300,
+                      return_spk_res=True, return_spk_center=True, disable_pbar=True)
+        if self.hotwords:
+            kwargs["hotword"] = self.hotwords
+        res = self.model.generate(**kwargs)
         if not res:
             return {"text": "", "sentences": []}
         item = res[0]
@@ -94,4 +131,9 @@ class Transcriber:
             "end_ms": s.get("end", 0),
             "text": s.get("text", ""),
         } for s in raw]
-        return {"text": item.get("text", ""), "sentences": sentences}
+        text = item.get("text", "")
+        if self.normalizer is not None:
+            text = self.normalizer(text)
+            for s in sentences:
+                s["text"] = self.normalizer(s["text"])
+        return {"text": text, "sentences": sentences}
