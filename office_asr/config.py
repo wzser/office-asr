@@ -30,6 +30,8 @@ class Settings:
     sample_rate: int = 16000       # Silero VAD 固定 16kHz
     chunk_samples: int = 512       # VAD 每帧采样点数（16k 下 32ms）
     vad_threshold: float = 0.5     # 人声置信度阈值，底噪大可调到 0.6
+    calibrate: bool = True         # 启动自检：测底噪，噪声会误触发时自动抬阈值
+    calibrate_sec: float = 3.0     # 自检采样时长（秒）
     pre_roll_chunks: int = 16      # 开口前保留约 0.5s，防吞字
     # 这两个默认值按 AMI 会议语料（12 场、6.89 小时）实测定的：8 秒静音 + 180 秒强切时
     # 有 54.5% 的切点落在人声中间（把话劈开），改成 3 秒 + 600 秒后降到 0.5%。

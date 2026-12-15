@@ -255,6 +255,83 @@ class Capture:
                 or len(self.recording_frames) >= self.max_seg_chunks):
             self._close_segment(datetime.now())
 
+    # ------------------------------------------------------------ 启动自检
+    def _calibrate(self):
+        """启动时测一段环境音，只在噪声确实会误触发 VAD 时才抬高阈值。
+
+        刻意保守，保证换回安静的麦克风（比如 MCP01）时行为完全不变：
+          - 噪声不触发 VAD → 阈值原样保留，不做任何调整；
+          - 只升不降，绝不把阈值调低；
+          - 不改系统输入音量，也不加软件增益。
+        自检期间采到的帧会照常送进状态机，不会丢音频。
+        """
+        s = self.s
+        need = max(1, int(s.calibrate_sec * s.sample_rate / s.chunk_samples))
+        frames = []
+        t0 = time.time()
+        if self.status is not None:
+            self.status.update("🔧 启动自检中（%.0f 秒），请保持安静..." % s.calibrate_sec)
+        while (len(frames) < need and not self.stop.is_set()
+               and time.time() - t0 < s.calibrate_sec + 5):
+            try:
+                chunk = self.audio_q.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if chunk is None:
+                break
+            frames.append(chunk)
+        if not frames:
+            log.warning("🔧 启动自检没采到音频，已跳过")
+            return
+
+        x = np.concatenate(frames, axis=0)
+        peak = float(np.abs(x).max())
+        rms = float(np.sqrt(np.mean(x ** 2)))
+        frame_rms = np.array([float(np.sqrt(np.mean(f ** 2))) for f in frames])
+        peak_db = 20 * math.log10(max(peak, 1e-9))
+        rms_db = 20 * math.log10(max(rms, 1e-9))
+        # 逐帧 RMS 的中位数比整体 RMS 更能代表底噪：有人突然出声不会把它拉高
+        floor_db = 20 * math.log10(max(float(np.median(frame_rms)), 1e-9))
+
+        probs = []
+        with torch.no_grad():
+            for f in frames:
+                probs.append(self.vad(torch.from_numpy(f), s.sample_rate).item())
+        max_prob = max(probs)
+        over = sum(1 for p in probs if p >= s.vad_threshold)
+        self.vad.reset_states()
+
+        log.info("🔧 启动自检：%d 帧（%.1fs）  底噪 %.1f dB（逐帧中位）/ RMS %.1f dB / 峰值 %.1f dB",
+                 len(frames), len(frames) * s.chunk_samples / s.sample_rate,
+                 floor_db, rms_db, peak_db)
+        log.info("   环境音在 VAD 上最大概率 %.3f，超过阈值 %.2f 的帧 %d/%d",
+                 max_prob, s.vad_threshold, over, len(frames))
+
+        if over > 0:
+            new_thr = min(0.9, round(max_prob + 0.05, 2))
+            if new_thr > s.vad_threshold:
+                log.warning("   环境噪声会误触发 VAD，阈值自动 %.2f → %.2f",
+                            s.vad_threshold, new_thr)
+                s.vad_threshold = new_thr
+            if s.vad_threshold <= max_prob:
+                log.warning("   噪声概率 %.3f 已高于阈值 %.2f，仍会误触发；"
+                            "建议换麦克风位置或调低系统输入音量", max_prob, s.vad_threshold)
+        else:
+            log.info("   环境噪声不触发 VAD，阈值保持 %.2f", s.vad_threshold)
+
+        if peak == 0.0:
+            log.error("   采到的音频全是 0：麦克风可能被静音或被系统禁用")
+        elif peak_db < -60.0:
+            log.warning("   峰值仅 %.1f dB，电平偏低（麦克风太远、被遮挡或增益太低）", peak_db)
+        if peak >= 0.98:
+            log.warning("   峰值 %.1f dB 已接近削波，建议调低系统输入音量", peak_db)
+        if floor_db > -40.0:
+            log.warning("   底噪 %.1f dB 偏高，误触发概率较大", floor_db)
+
+        # 自检期间的帧照常送进状态机，不丢音频
+        for f in frames:
+            self._process_chunk(f)
+
     # ------------------------------------------------------------ 主循环
     def run(self):
         s = self.s
@@ -295,6 +372,9 @@ class Capture:
         signal.signal(signal.SIGINT, on_signal)
         if hasattr(signal, "SIGTERM"):
             signal.signal(signal.SIGTERM, on_signal)
+
+        if s.calibrate and stream is not None:
+            self._calibrate()
 
         log.info("🎙️ 正在持续监听人声...（Ctrl+C 停止）")
         try:
