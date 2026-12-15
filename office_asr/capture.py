@@ -3,6 +3,7 @@ import collections
 import json
 import logging
 import math
+import os
 import queue
 import signal
 import socket
@@ -12,15 +13,15 @@ import threading
 import time
 from dataclasses import asdict
 from datetime import datetime
+from itertools import chain
 from pathlib import Path
 from urllib.parse import urlparse
 
 import numpy as np
-import soundfile as sf
-import torch
 
 from .archive import append_ledger, compress_to_opus, resolve_ffmpeg
-from .devices import iter_file_frames, open_input_stream, select_device
+from .devices import (StreamCloseError, close_input_stream, iter_file_frames,
+                      open_input_stream, refresh_devices, select_device)
 
 log = logging.getLogger(__name__)
 
@@ -32,6 +33,7 @@ def load_vad_model():
         return load_silero_vad(onnx=False)
     except Exception as e:
         log.warning("silero-vad 包不可用（%s），回落到 torch.hub", e)
+        import torch
         model, _ = torch.hub.load(
             repo_or_dir="snakers4/silero-vad", model="silero_vad",
             force_reload=False, onnx=False, trust_repo=True)
@@ -96,7 +98,6 @@ class Capture:
         self.archived = 0
         self._peak = 0.0
         self._chunk_count = 0
-        self.audio_q = queue.Queue()
         self.worker_q = queue.Queue()
         self.stop = threading.Event()
         self.vad = None
@@ -139,11 +140,19 @@ class Capture:
             return resp.json()
 
     def _archive_one(self, frames, start_dt, end_dt):
+        import soundfile as sf
         s = self.s
         date_dir = s.path("archive_root") / start_dt.strftime("%Y-%m-%d")
         audio_dir = date_dir / "audio"
         audio_dir.mkdir(parents=True, exist_ok=True)
-        stem = "%s_%s_%s" % (s.room_id, start_dt.strftime("%H%M%S"), end_dt.strftime("%H%M%S"))
+        base = "%s_%s_%s" % (s.room_id, start_dt.strftime("%H%M%S"), end_dt.strftime("%H%M%S"))
+        # 瞬间断流再恢复时，两段可能在同一秒内开始、结束。不要覆盖旧音频。
+        stem = base
+        n = 1
+        while ((audio_dir / (stem + ".wav")).exists() or (audio_dir / (stem + ".opus")).exists()
+               or (date_dir / "discarded" / (stem + ".opus")).exists()):
+            n += 1
+            stem = "%s_%d" % (base, n)
         tmp_wav = audio_dir / (stem + ".wav")
         final_opus = audio_dir / (stem + ".opus")
         ledger = date_dir / "transcripts.jsonl"
@@ -192,20 +201,28 @@ class Capture:
             log.error("处理异常，保留原始 WAV（%s）：%s", tmp_wav, e)
 
     # ------------------------------------------------------------ 切片状态机
-    def _close_segment(self, end_dt):
-        s = self.s
-        if self.speech_chunks >= self.min_speech_chunks:
-            trim = max(0, self.silence_chunks - s.pre_roll_chunks)
-            valid = self.recording_frames[:-trim] if trim > 0 else self.recording_frames
-            self.worker_q.put((valid, self.seg_start_dt, end_dt))
-        else:
-            log.info("⚪ 过滤短杂音（< %.1fs），忽略", s.min_speech_sec)
+    def _reset_segment(self):
         self.is_recording = False
         self.recording_frames = []
+        self.seg_start_dt = None
+        self.speech_chunks = self.silence_chunks = 0
         # pre_roll 只在“监听中”才追加，录音期间一直是冻结的。不清空的话，强制切片
         # （单段顶到 max_segment_sec）后下一段会拿上一段开始前的旧音频当开头。
         self.pre_roll.clear()
         self.vad.reset_states()
+
+    def _close_segment(self, end_dt):
+        trim = max(0, self.silence_chunks - self.s.pre_roll_chunks)
+        valid = self.recording_frames[:-trim] if trim > 0 else self.recording_frames
+        self.worker_q.put((valid, self.seg_start_dt, end_dt))
+        self._reset_segment()
+
+    def _filter_or_close(self):
+        if self.speech_chunks >= self.min_speech_chunks:
+            self._close_segment(datetime.now())
+        else:
+            log.info("⚪ 过滤短杂音（< %.1fs），忽略", self.s.min_speech_sec)
+            self._reset_segment()
 
     def _render_status(self):
         """每 8 帧（约 0.25s）刷新一次状态行：电平 + 是否在录音 + 已归档段数。"""
@@ -223,6 +240,11 @@ class Capture:
             head = "🎙  监听中      "
         self.status.update("%s  电平 %s %4.0fdB  已归档 %d 段" % (head, bar, db, self.archived))
 
+    def _speech_prob(self, chunk):
+        import torch
+        with torch.no_grad():
+            return self.vad(torch.from_numpy(chunk), self.s.sample_rate).item()
+
     def _process_chunk(self, chunk):
         s = self.s
         self._peak = max(self._peak, float(np.abs(chunk).max()))
@@ -230,16 +252,14 @@ class Capture:
         if self._chunk_count % 8 == 0:
             self._render_status()
 
-        with torch.no_grad():
-            prob = self.vad(torch.from_numpy(chunk), s.sample_rate).item()
-        is_speech = prob >= s.vad_threshold
+        is_speech = self._speech_prob(chunk) >= s.vad_threshold
 
         if not self.is_recording:
             self.pre_roll.append(chunk)
             if is_speech:
                 self.is_recording = True
                 self.seg_start_dt = datetime.now()
-                self.recording_frames = list(self.pre_roll)
+                self.recording_frames = list(self.pre_roll) or [chunk]
                 self.speech_chunks = 1
                 self.silence_chunks = 0
                 log.info("🔴 检测到对话，开始切片（%s）", self.seg_start_dt.strftime("%H:%M:%S"))
@@ -253,10 +273,10 @@ class Capture:
             self.silence_chunks += 1
         if (self.silence_chunks >= self.max_silence_chunks
                 or len(self.recording_frames) >= self.max_seg_chunks):
-            self._close_segment(datetime.now())
+            self._filter_or_close()
 
     # ------------------------------------------------------------ 启动自检
-    def _calibrate(self):
+    def _calibrate(self, chunks):
         """启动时测一段环境音，只在噪声确实会误触发 VAD 时才抬高阈值。
 
         刻意保守，保证换回安静的麦克风（比如 MCP01）时行为完全不变：
@@ -268,20 +288,17 @@ class Capture:
         s = self.s
         need = max(1, int(s.calibrate_sec * s.sample_rate / s.chunk_samples))
         frames = []
-        t0 = time.time()
+        deadline = time.monotonic() + s.calibrate_sec + s.stream_timeout_sec
         if self.status is not None:
             self.status.update("🔧 启动自检中（%.0f 秒），请保持安静..." % s.calibrate_sec)
-        while (len(frames) < need and not self.stop.is_set()
-               and time.time() - t0 < s.calibrate_sec + 5):
-            try:
-                chunk = self.audio_q.get(timeout=0.5)
-            except queue.Empty:
-                continue
-            if chunk is None:
-                break
+        for chunk in chunks:
             frames.append(chunk)
-        if not frames:
-            log.warning("🔧 启动自检没采到音频，已跳过")
+            if len(frames) >= need or time.monotonic() >= deadline:
+                break
+        else:
+            # 自检时断流或停止，用原阈值处理已收到的帧。
+            for f in frames:
+                self._process_chunk(f)
             return
 
         x = np.concatenate(frames, axis=0)
@@ -293,10 +310,7 @@ class Capture:
         # 逐帧 RMS 的中位数比整体 RMS 更能代表底噪：有人突然出声不会把它拉高
         floor_db = 20 * math.log10(max(float(np.median(frame_rms)), 1e-9))
 
-        probs = []
-        with torch.no_grad():
-            for f in frames:
-                probs.append(self.vad(torch.from_numpy(f), s.sample_rate).item())
+        probs = [self._speech_prob(f) for f in frames]
         max_prob = max(probs)
         over = sum(1 for p in probs if p >= s.vad_threshold)
         self.vad.reset_states()
@@ -332,82 +346,192 @@ class Capture:
         for f in frames:
             self._process_chunk(f)
 
+    # ------------------------------------------------------------ 音频源
+    def _mic_frames(self, mic):
+        """自检和监听都从这里取帧。静音也会有帧，只有驱动不再送帧才算超时。"""
+        timeout = self.s.stream_timeout_sec
+        deadline = time.monotonic() + timeout
+        while not self.stop.is_set():
+            if mic.ended_event.is_set():
+                mic.error = "收到音频流结束通知"
+                return
+            try:
+                if not mic.stream.active:
+                    mic.error = "音频流已停止"
+                    return
+            except Exception as e:
+                mic.error = "读取音频流状态失败：%s" % e
+                return
+            try:
+                remaining = max(0, deadline - time.monotonic())
+                chunk = mic.audio_q.get(timeout=min(0.5, remaining))
+            except queue.Empty:
+                if not self.stop.is_set() and time.monotonic() >= deadline:
+                    mic.error = "连续 %gs 未收到音频帧" % timeout
+                    return
+                continue
+            deadline = time.monotonic() + timeout
+            yield chunk
+
+    def _drain(self, audio_q, disconnected=False):
+        # 用结束标记划定边界，避免退出时新到的回调让队列永远排不完。
+        audio_q.put(None)
+        while (chunk := audio_q.get()) is not None:
+            self._process_chunk(chunk)
+        if not self.is_recording:
+            self._reset_segment()
+        elif disconnected:
+            # 拔线可能截短一句话，不能按短杂音过滤。
+            self._close_segment(datetime.now())
+        else:
+            self._filter_or_close()
+
+    def _release(self, mic):
+        try:
+            self._drain(mic.audio_q, disconnected=bool(mic.error))
+        finally:
+            close_input_stream(mic.stream)
+
+    def _reconnect(self, original_name, lost_at):
+        if self.status is not None:
+            self.status.update("🎙  麦克风断流，等待重连...")
+        next_notice = lost_at
+        while not self.stop.is_set():
+            try:
+                refresh_devices()
+                device = select_device(self.s.device, original_name)
+                mic = open_input_stream(device, self.s, attempts=1)
+            except StreamCloseError:
+                raise
+            except Exception as e:
+                reason = str(e)
+            else:
+                # 驱动可能开流成功却立即停流。收到第一帧才算恢复，避免空转、刷屏。
+                chunks = self._mic_frames(mic)
+                first = next(chunks, None)
+                if first is not None:
+                    log.info("麦克风已重连：[%d] %s，采样率 %dHz，中断 %.1fs",
+                             device["index"], device["name"], mic.rate, time.monotonic() - lost_at)
+                    self._peak = 0.0
+                    self._render_status()
+                    return mic, chain((first,), chunks)
+                self._release(mic)
+                reason = mic.error
+            if self.stop.is_set():
+                break
+            now = time.monotonic()
+            if now >= next_notice:
+                log.info("等待麦克风重连：%s", reason)
+                next_notice = now + 30
+            self.stop.wait(self.s.reconnect_interval_sec)
+        return None, None
+
+    def _listen(self, device):
+        try:
+            mic = open_input_stream(device, self.s)
+        except StreamCloseError:
+            raise
+        except Exception as e:
+            raise SystemExit("无法启动录音设备：%s" % e) from e
+        log.info("已开流：[%d] %s，采样率 %dHz", device["index"], device["name"], mic.rate)
+        if mic.rate != self.s.sample_rate:
+            log.info("设备不支持 %dHz，已按 %dHz 开流并重采样", self.s.sample_rate, mic.rate)
+        chunks = self._mic_frames(mic)
+        calibrate = self.s.calibrate
+        log.info("🎙️ 正在持续监听人声...（Ctrl+C 停止）")
+        while mic is not None:
+            try:
+                if calibrate:
+                    self._calibrate(chunks)
+                    calibrate = False
+                for chunk in chunks:
+                    self._process_chunk(chunk)
+            finally:
+                lost_at = time.monotonic()
+                if mic.error:
+                    log.warning("麦克风断流：%s", mic.error)
+                self._release(mic)
+            if self.stop.is_set():
+                return
+            mic, chunks = self._reconnect(device["name"], lost_at)
+
+    def _replay(self):
+        log.info("回放模式：%s（不占用麦克风）", self.replay_file)
+        audio_q = queue.Queue()
+        errors = []
+
+        def feed():
+            try:
+                for chunk in iter_file_frames(self.replay_file, self.s):
+                    if self.stop.is_set():
+                        break
+                    audio_q.put(chunk)
+            except Exception as e:
+                errors.append(e)
+            finally:
+                audio_q.put(None)
+
+        threading.Thread(target=feed, daemon=True).start()
+        while not self.stop.is_set():
+            try:
+                chunk = audio_q.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if chunk is None:
+                break
+            self._process_chunk(chunk)
+        self._drain(audio_q)
+        if errors:
+            raise SystemExit("回放失败：%s" % errors[0])
+
     # ------------------------------------------------------------ 主循环
     def run(self):
         s = self.s
+        if not self.replay_file:
+            for name in ("stream_timeout_sec", "reconnect_interval_sec"):
+                value = getattr(s, name)
+                if not math.isfinite(value) or value <= 0:
+                    raise SystemExit("%s 必须是正数" % name)
+            try:
+                device = select_device(s.device)
+            except ValueError as e:
+                raise SystemExit(str(e)) from e
+
         self.vad = load_vad_model()
         self.vad.eval()
-        worker = threading.Thread(target=self._worker, daemon=True)
-        worker.start()
-
         server_proc = server_log = None
         if s.transcribe and self.auto_server:
             server_proc, server_log = ensure_local_server(s)
 
-        stream = None
-        if self.replay_file:
-            log.info("回放模式：%s（不占用麦克风）", self.replay_file)
-
-            def feed():
-                for chunk in iter_file_frames(self.replay_file, s):
-                    self.audio_q.put(chunk)
-                self.audio_q.put(None)
-
-            threading.Thread(target=feed, daemon=True).start()
-        else:
-            dev_id = select_device(s.device)
-            try:
-                stream, rate = open_input_stream(dev_id, s, self.audio_q)
-                log.info("已开流：设备 %s，采样率 %dHz",
-                         dev_id if dev_id is not None else "系统默认", rate)
-            except Exception as e:
-                log.error("无法启动录音设备：%s", e)
-                self.worker_q.put(None)
-                worker.join()
-                raise SystemExit(1)
-
         def on_signal(signum, frame):
             self.stop.set()
 
-        signal.signal(signal.SIGINT, on_signal)
-        if hasattr(signal, "SIGTERM"):
-            signal.signal(signal.SIGTERM, on_signal)
-
-        if s.calibrate and stream is not None:
-            self._calibrate()
-
-        log.info("🎙️ 正在持续监听人声...（Ctrl+C 停止）")
+        worker = threading.Thread(target=self._worker, daemon=True)
+        worker.start()
+        handlers = {sig: signal.signal(sig, on_signal) for sig in (signal.SIGINT, signal.SIGTERM)}
+        fatal = None
         try:
-            while not self.stop.is_set():
-                try:
-                    chunk = self.audio_q.get(timeout=0.5)
-                except queue.Empty:
-                    continue
-                if chunk is None:
-                    break
-                self._process_chunk(chunk)
+            if self.replay_file:
+                self._replay()
+            else:
+                self._listen(device)
+        except StreamCloseError as e:
+            fatal = e
         finally:
-            if stream is not None:
-                try:
-                    stream.stop()      # 先停流，队列不再增长
-                    stream.close()
-                except Exception:
-                    pass
-            # 退出前把队列里已采集的帧处理完，并封口正在录制的片段，避免丢段
-            while True:
-                try:
-                    chunk = self.audio_q.get_nowait()
-                except queue.Empty:
-                    break
-                if chunk is not None:
-                    self._process_chunk(chunk)
-            if self.is_recording:
-                self._close_segment(datetime.now())
             self.worker_q.put(None)
-            worker.join()      # 等归档线程把队列里的片段全部落盘
-            if server_proc is not None:
-                server_proc.terminate()
-                server_log.close()
-            if self.status is not None:
-                self.status.disable()
-            log.info("已退出。")
+            self.worker_q.join()
+            worker.join()
+            try:
+                if server_proc is not None:
+                    server_proc.terminate()
+                    server_log.close()
+                if self.status is not None:
+                    self.status.disable()
+            finally:
+                for sig, handler in handlers.items():
+                    signal.signal(sig, handler)
+                if fatal:
+                    # 正常退出会触发 sounddevice 的 atexit，再次进入已死锁的 PortAudio。
+                    log.error("%s，已等待归档完成，跳过 PortAudio 清理并强制退出，请由守护进程重启", fatal)
+                    os._exit(1)
+        log.info("已退出。")

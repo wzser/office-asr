@@ -13,6 +13,8 @@ from .config import Settings, load
 # 暴露到命令行的配置项（其余项只能用配置文件或环境变量改）
 SETTING_FLAGS = [
     ("device", str, "录音设备：名称关键字或编号（留空则交互式选择）"),
+    ("stream_timeout_sec", float, "麦克风连续无帧多久判定断流（秒）"),
+    ("reconnect_interval_sec", float, "麦克风断流后重试间隔（秒）"),
     ("archive_root", str, "归档根目录"),
     ("room_id", str, "房间标识，写进归档文件名和台账"),
     ("endpoint", str, "转写服务端地址"),

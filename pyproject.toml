@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "office-asr"
-version = "0.1.0"
+version = "0.2.0"
 description = "办公室持续录音 + 自动切片归档 + 说话人分离"
 requires-python = ">=3.9"
 dependencies = [

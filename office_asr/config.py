@@ -29,6 +29,8 @@ class Settings:
     device: str = ""              # 设备关键字或编号；留空则交互式选择
     sample_rate: int = 16000       # Silero VAD 固定 16kHz
     chunk_samples: int = 512       # VAD 每帧采样点数（16k 下 32ms）
+    stream_timeout_sec: float = 5.0      # 连续无帧多久判定断流（秒）
+    reconnect_interval_sec: float = 2.0  # 断流后重新枚举设备的间隔（秒）
     vad_threshold: float = 0.5     # 人声置信度阈值，底噪大可调到 0.6
     calibrate: bool = True         # 启动自检：测底噪，噪声会误触发时自动抬阈值
     calibrate_sec: float = 3.0     # 自检采样时长（秒）
