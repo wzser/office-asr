@@ -1,0 +1,229 @@
+# office-asr
+
+放一台旧笔记本，配一个 **80 块钱** 的全向麦，就能给办公室搭一套**全天候本地自动录音 + 语音转文字 + 声纹区分**系统。
+
+有人说话自动开始录，安静下来自动切段、转成带标点和说话人编号的文字台账，原始音频压成很小的 Opus 文件按天存好——**全程本地跑，不传第三方云端，不花 API 钱**。
+
+---
+
+## 实测硬件与收音效果
+
+我们自己在办公室长期稳定跑这套工具，用的麦克风是：
+
+> **联想 thinkplus 全向麦克风智能视频会议室便携无线蓝牙音箱 MCP01**（约人民币 80 元）
+
+**真实环境实测表现：**
+- **覆盖空间**：约 **40 平方米**的办公室，**半径 5 米**范围内都能清晰收音。
+- **持续运行**：全天挂着自动监听，有人开口就录、说完自动转写并持续更新声纹库，不用手动按开始/停止。
+- **开箱即用的调校参数**：仓库里的默认参数（VAD 触发、静音封包、说话人聚类阈值、跨片段声纹匹配阈值）已经针对 MCP01 和办公室远场环境调校好。用这套默认参数搭配 MCP01，日常多人讨论的人声区分效果已经很稳，不用自己从头摸索调参。
+
+---
+
+## 资源占用与最低设备要求
+
+这套工具特别适合**翻出一台闲置旧笔记本、老 Mac mini 或旧办公电脑**，插上电源关掉休眠、连上全向麦，放在办公室角落 **24 小时挂着**。
+
+**我们自己在 2017 年老款 Intel 笔记本（i7-7700HQ 4 核、16GB 内存、纯 CPU 无独显加速）上的实测占用：**
+- **内存**：转写服务端加载全部 4 个模型（识别 + VAD + 标点 + 声纹）后常驻约 **2.9 GB**；加上录音端，本机一体运行共占约 **3.5～4 GB** 内存。
+- **CPU**：平时没人说话监听时，服务端几乎 **0.1%**，录音端 Silero VAD 开销很低；只在一段对话结束切段转写时短暂拉高 CPU。在这台 2017 年老 CPU 上，转写 130 秒音频约需 23 秒（RTF 约 `0.07`），远快于实时说话速度，不会积压。
+- **硬盘**：
+  - 首次拉取 ModelScope 模型缓存约 **2.1 GB**（加上 Python 依赖，整套环境预留 **6 GB** 空间足够）。
+  - 归档音频默认压缩成 `24kbps` Opus，**每小时有效人声仅约 10.8 MB**。按每天有效沟通 2～4 小时算，一个月大概只占 **0.6～1.3 GB**，挂一整年也不用焦虑硬盘满。
+
+**最低设备要求：**
+- **单机一体跑（推荐，省事）**：任意 **4 核 CPU**（无需独立显卡；有 Apple Silicon `mps` 或 NVIDIA `cuda` 会更快）、**8 GB 内存**（推荐 16 GB 更宽裕）、**6 GB 以上空闲硬盘**，macOS / Linux / Windows 均可。
+- **录算分离（极低配闲置机也能用）**：办公室挂麦的机器只需要 **2 GB 内存 + 双核 CPU**（如老旧小主机或树莓派）跑录音端，把 `office-asr serve` 放在局域网另一台有 8 GB+ 内存的机器上即可。
+
+> **24 小时挂机小建议**：记得把系统电源设置成「插电永不休眠 / 不断网」（例如 macOS 可用 `pmset -c sleep 0 disksleep 0`），避免电脑休眠导致录音中断。
+
+---
+
+## 它能干什么
+
+- **开口就录、安静就切，不吞开头字**
+  用 Silero VAD 每 32ms 实时检测有没有人声，开口前自动保留约 0.5 秒缓冲（防止第一个字被切掉）；连续安静 8 秒自动封包，聊太久到 180 秒自动分段；短于 1.5 秒的咳嗽、关门、敲键盘等杂音直接过滤。
+- **人声区分比默认 FunASR 更稳（尤其是短对话）**
+  FunASR 自带的谱聚类有个硬伤：语音嵌入少于 20 个（比如十几秒的双人对话）会直接放弃聚类，把整段全标成同一个人；多人短片段也容易猜错人数。
+  `office-asr` 把聚类后端换成了**余弦距离阈值层次聚类 + 碎簇吸收 + 质心合并**（见 `office_asr/diar.py`）。在 1～5 人真值测试里，说话人数量全部判对，片段级准确率 **99.3%～100%**。
+- **跨片段持久声纹库：同一个人换个时间说，编号还是同一个**
+  只靠单段聚类的话，张三在上午是 `spk_0`，下午可能就变成 `spk_2`。
+  本项目内置持久化声纹库（`speaker_bank.json`），每段转写完用**匈牙利算法全局配对 + 贪心补配**和历史声纹对齐：认出来的直接沿用旧编号，并按说话时长加权更新声纹（设上限 300 秒，越说越稳又不会被早期噪声锁死）；认不出来的才分配新编号。文件写入走原子替换，断电也不损坏声纹库。
+- **省硬盘、不丢录音**
+  转写完把 WAV 压成 `24kbps` 的 Opus 音频按天归档；如果 VAD 误触发了纯环境噪声（转出空文本），音频不会直接删掉，而是挪到 `discarded/` 方便排查；如果转写服务偶发异常，原始 WAV 会完整留着，事后随时能补转。
+- **一条命令开跑，也能「录音机 + 算力机」分开部署**
+  直接跑 `office-asr run`，本机没起转写服务时会自动在后台拉起来；如果办公室放的是一台弱机器，也可以把 `office-asr serve` 跑在局域网里带 GPU 或 Apple Silicon 的机器上，录音端只负责收音、切片和上传。
+- **跨平台省心细节**
+  - 自动选计算设备：Apple Silicon 用 `mps`，NVIDIA 显卡用 `cuda`，其余走 `cpu`（主动避开 Intel Mac 核显开 MPS 的坑）。
+  - 兼容挑剔的声卡：优先 16kHz 开流，设备不支持时（常见于 Linux ALSA）自动按原生采样率开流并实时多相重采样到 16kHz。
+  - 自带 `ffmpeg` 兜底：没装系统 `ffmpeg` 时，自动调用 `imageio-ffmpeg` 内置二进制，不用折腾 Homebrew / apt。
+  - 实时终端电平条：直接跑能看到录音状态、电平和已归档段数；重定向日志或挂后台服务时自动静默，不把日志刷乱。
+
+---
+
+## 配合 Ultra Matrix 沉淀公司知识库
+
+`office-asr` 每天按日期输出的 `transcripts.jsonl` 是干净的结构化对话记录（含时间、说话人编号和完整标点文本）。如果你也在用 **Ultra Matrix**，可以直接把这些日常沟通和会议转写接入进去，让团队每天的口头讨论自动变成可检索、可沉淀的素材，持续建立和维护整个公司的知识库。
+
+想了解 Ultra Matrix 的完整用法，可以查看：[Ultra Matrix 产品指南](https://jxs9pwkdvwn.feishu.cn/wiki/XOBmwhiC3ipQqMkhTAfcFeYrnOc)
+
+---
+
+## 快速开始
+
+### 1. 环境准备
+
+需要 **Python >= 3.9**。首次运行会自动从 ModelScope 下载语音识别、标点和声纹模型（约 2GB），请确保磁盘空间充足。
+
+```bash
+git clone https://github.com/wzser/office-asr.git
+cd office-asr
+
+python3 -m venv .venv
+source .venv/bin/activate
+
+# 通用安装（按你的平台自动选合适版本）
+pip install -e .
+```
+
+> **提示**：
+> - 如果你是 **macOS x86_64 + Python 3.9**，仓库里的 `requirements.txt` 记录了实测跑通的精确版本组合（`numpy < 2`、`torch==2.2.2`、`cryptography==48.0.1`），可以直接 `pip install -r requirements.txt && pip install --no-deps -e .`。
+> - **Linux** 用户若提示枚举不到音频设备，请先装系统 PortAudio：`sudo apt install portaudio19-dev`（或 `libportaudio2`）。
+> - **macOS** 首次运行记得在「系统设置 → 隐私与安全性 → 麦克风」给终端放行权限。
+
+### 2. 环境自检与查看麦克风
+
+```bash
+# 检查依赖、计算设备、ffmpeg、模型缓存与可用麦克风
+office-asr doctor
+
+# 列出当前所有音频输入设备
+office-asr devices
+```
+
+### 3. 开始持续录音
+
+```bash
+# 交互式选择麦克风，自动拉起本地转写服务并开始监听
+office-asr run
+
+# 也可以直接按设备名关键字或编号指定麦克风（比如蓝牙连上 MCP01 后）
+office-asr run MCP01
+```
+
+按 `Ctrl+C` 停止时，程序会先把缓冲里正在录的那一段封口并完成归档再退出，不会把最后一句话截断丢掉。
+
+---
+
+## 常用命令速查
+
+| 命令 | 用途 |
+|---|---|
+| `office-asr run [设备名或编号]` | 主命令：持续监听、自动切片、转写并归档 |
+| `office-asr run --file demo.wav` | 回放模式：用音频文件代替麦克风走完整流程，方便调试参数 |
+| `office-asr run --no-transcribe` | 只录音切片并压成 Opus 归档，不做转写（离线/弱机适用） |
+| `office-asr serve --host 0.0.0.0 --port 8005` | 单独启动 HTTP 转写与声纹服务（供局域网录音端调用） |
+| `office-asr transcribe audio.wav` | 单次转写一个音频文件（加 `--json` 输出 JSON，加 `--no-bank` 不读写声纹库） |
+| `office-asr devices` | 列出所有可用音频输入设备 |
+| `office-asr speakers` | 查看当前声纹库里记录了哪些说话人、累计时长和命中次数（加 `--reset` 清空） |
+| `office-asr config` | 打印当前生效的所有配置项及来源 |
+| `office-asr doctor` | 一键排查运行环境与依赖 |
+
+**录音机与算力机分开跑示例：**
+
+```bash
+# 机器 A（带 GPU / Apple Silicon）：只跑转写服务
+office-asr serve --host 0.0.0.0 --port 8005
+
+# 机器 B（办公室接 MCP01 麦克风）：只负责监听、切片和上传
+office-asr run MCP01 --endpoint http://192.168.1.10:8005/transcribe
+```
+
+---
+
+## 归档长什么样
+
+默认按天存放在 `archive_data/` 下：
+
+```text
+archive_data/
+└── 2026-12-15/
+    ├── transcripts.jsonl          # 当天全部转写台账（每行一个 JSON 片段）
+    ├── audio/
+    │   └── office_101502_101734.opus
+    └── discarded/                 # VAD 误触发但转写为空的噪声音频（留底排查用）
+```
+
+`transcripts.jsonl` 中每一行是一段对话：
+
+```json
+{
+  "room_id": "office",
+  "start_time": "2026-12-15T10:15:02.123456",
+  "end_time": "2026-12-15T10:17:34.654321",
+  "duration_sec": 152.53,
+  "audio_file": "archive_data/2026-12-15/audio/office_101502_101734.opus",
+  "full_text": "这个需求我们今天下午先把方案定下来，没问题明天就开始做。",
+  "utterances": [
+    {"speaker": "spk_0", "start_ms": 420, "end_ms": 3890, "text": "这个需求我们今天下午先把方案定下来，"},
+    {"speaker": "spk_1", "start_ms": 4120, "end_ms": 6210, "text": "没问题明天就开始做。"}
+  ]
+}
+```
+
+---
+
+## 配置与调校参数
+
+换机器或调参数都不用改代码，配置按以下优先级覆盖：
+
+> **命令行参数 > 环境变量（`OFFICE_ASR_<字段名大写>`） > 配置文件（`--config` / `./office_asr.json` / `~/.config/office_asr/config.json`） > 默认值**
+
+以下是已经针对 **thinkplus MCP01** 在 40㎡ 办公室调校好的核心默认值：
+
+| 参数 | 默认值 | 说明 |
+|---|---:|---|
+| `vad_threshold` | `0.5` | Silero VAD 人声置信度阈值（空调/街道底噪特别大时可调到 `0.6`） |
+| `pre_roll_chunks` | `16` | 开口前保留约 `0.5s` 缓冲，防止开头吞字 |
+| `silence_limit_sec` | `8.0` | 连续静音超过 8 秒自动封包，兼顾对话停顿与实时落盘 |
+| `min_speech_sec` | `1.5` | 短于 1.5 秒的瞬间杂音直接丢弃 |
+| `max_segment_sec` | `180.0` | 单段最长 3 分钟，避免长会议一直不落盘或聚类耗时过长 |
+| `diar_dist_thr` | `0.65` | 单段说话人层次聚类余弦距离阈值（实测 `0.60~0.70` 区间最稳） |
+| `diar_merge_cos` | `0.80` | 质心余弦相似度超过该值自动合并 |
+| `diar_min_size` | `3` | 少于 3 个窗口的碎簇自动并入最相似的说话人 |
+| `diar_max_spks` | `15` | 单段最大说话人数上限 |
+| `bank_match_thr` | `0.60` | 跨片段声纹库匹配相似度阈值 |
+| `bank_max_speakers` | `60` | 声纹库最多保留的说话人数（超限时淘汰累计时长最少的） |
+| `bank_max_weight` | `300.0` | 单个声纹累计时长权重上限（秒） |
+| `opus_bitrate` | `24k` | 归档音频码率，清晰人声兼顾极小体积 |
+
+如果你改了配置文件，随时跑 `office-asr config` 核对最终生效值和来源。
+
+---
+
+## 用到的开源项目
+
+本项目站在以下优秀开源项目与模型的肩膀上，在此一并致谢：
+
+| 项目 / 模型 | 用途 |
+|---|---|
+| [FunASR](https://github.com/modelscope/FunASR)（`paraformer-zh` / `fsmn-vad` / `ct-punc` / `cam++`） | 中文语音识别、端点检测、标点恢复与 CAM++ 声纹特征提取 |
+| [Silero VAD](https://github.com/snakers4/silero-vad) | 录音端低延迟实时人声检测与自动切片 |
+| [ModelScope](https://github.com/modelscope/modelscope) | 开源语音模型托管与自动拉取缓存 |
+| [PyTorch](https://github.com/pytorch/pytorch) & [torchaudio](https://github.com/pytorch/audio) | 深度学习推理后端（支持 CPU / MPS / CUDA） |
+| [scikit-learn](https://github.com/scikit-learn/scikit-learn) | 说话人层次聚类（`AgglomerativeClustering`） |
+| [SciPy](https://github.com/scipy/scipy) | 跨片段声纹匈牙利算法全局配对（`linear_sum_assignment`）与音频多相重采样（`resample_poly`） |
+| [NumPy](https://github.com/numpy/numpy) | 音频帧缓冲与声纹向量计算 |
+| [python-sounddevice](https://github.com/spatialaudio/python-sounddevice)（[PortAudio](https://www.portaudio.com/)） | 跨平台实时麦克风音频流采集 |
+| [python-soundfile](https://github.com/bastibe/python-soundfile)（[libsndfile](https://github.com/libsndfile/libsndfile)） | WAV 音频文件读写 |
+| [FFmpeg](https://ffmpeg.org/) & [imageio-ffmpeg](https://github.com/imageio/imageio-ffmpeg) | Opus 音频压缩归档及跨平台静态二进制兜底 |
+| [FastAPI](https://github.com/fastapi/fastapi) & [Uvicorn](https://github.com/encode/uvicorn) & [Requests](https://github.com/psf/requests) | 本地 / 局域网 HTTP 转写与声纹管理服务 |
+
+---
+
+## 隐私提醒
+
+默认生成的 `archive_data/`（录音与转写文字）和 `speaker_bank.json`（声纹特征）均保存在本地目录，**请勿将它们提交到公开仓库**。在办公环境部署时，请提前告知团队成员并遵守当地隐私与合规要求。
+
+## License
+
+MIT

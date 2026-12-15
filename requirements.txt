@@ -1,0 +1,21 @@
+# 本机（macOS 13 x86_64 / Python 3.9）实测跑通的版本组合。
+# 换机器时不用照抄：pyproject.toml 里是宽松约束，pip 会按平台挑合适的版本。
+# 关键是 torch / torchaudio / numpy 三者互相兼容，且 numpy < 2。
+
+numpy==1.26.4
+torch==2.2.2
+torchaudio==2.2.2
+funasr==1.4.29
+modelscope==1.37.1
+# py3.9/x86_64 上 cryptography 新版没有预编译包，会触发 Rust 源码编译并失败
+cryptography==48.0.1
+fastapi
+uvicorn
+python-multipart
+sounddevice==0.5.6
+soundfile==0.13.1
+requests
+silero-vad==6.3
+imageio-ffmpeg==0.6.0
+scipy
+scikit-learn

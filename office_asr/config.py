@@ -1,0 +1,109 @@
+# 配置：默认值 -> 配置文件 -> 环境变量 -> 命令行，四层依次覆盖。
+#
+# 换机器时只需要改配置文件或环境变量，不用动代码：
+#   1. 命令行 --config 指定的文件
+#   2. 当前目录的 office_asr.json
+#   3. ~/.config/office_asr/config.json
+#   4. 环境变量 OFFICE_ASR_<字段名大写>
+#   5. 命令行同名参数
+import json
+import os
+from dataclasses import dataclass, fields
+from pathlib import Path
+
+ENV_PREFIX = "OFFICE_ASR_"
+
+
+def config_candidates(explicit=None):
+    out = []
+    if explicit:
+        out.append(Path(explicit).expanduser())
+    out.append(Path.cwd() / "office_asr.json")
+    out.append(Path.home() / ".config" / "office_asr" / "config.json")
+    return out
+
+
+@dataclass
+class Settings:
+    # ---- 采集
+    device: str = ""              # 设备关键字或编号；留空则交互式选择
+    sample_rate: int = 16000       # Silero VAD 固定 16kHz
+    chunk_samples: int = 512       # VAD 每帧采样点数（16k 下 32ms）
+    vad_threshold: float = 0.5     # 人声置信度阈值，底噪大可调到 0.6
+    pre_roll_chunks: int = 16      # 开口前保留约 0.5s，防吞字
+    silence_limit_sec: float = 8.0  # 连续静音超过这么久就封包
+    min_speech_sec: float = 1.5    # 短于这么久的杂音直接丢弃
+    max_segment_sec: float = 180.0  # 单段最长时长，到点强制切片
+    # ---- 归档
+    archive_root: str = "archive_data"
+    room_id: str = "office"
+    opus_bitrate: str = "24k"
+    # ---- 转写
+    endpoint: str = "http://127.0.0.1:8005/transcribe"
+    asr_timeout_sec: int = 600
+    transcribe: bool = True        # False = 只归档音频，不请求转写
+    # ---- 服务端
+    host: str = "127.0.0.1"
+    port: int = 8005
+    compute_device: str = ""       # cpu / mps / cuda；留空自动判断
+    # ---- 声纹库
+    bank_path: str = "speaker_bank.json"   # 留空则关闭跨片段 ID
+    bank_match_thr: float = 0.60
+    bank_max_speakers: int = 60
+    bank_max_weight: float = 300.0
+    # ---- 说话人聚类
+    diar_dist_thr: float = 0.65
+    diar_merge_cos: float = 0.80
+    diar_min_size: int = 3
+    diar_max_spks: int = 15
+    # ---- 日志
+    log_level: str = "INFO"
+    log_file: str = ""
+
+    def path(self, name):
+        return Path(getattr(self, name)).expanduser()
+
+
+def _coerce(value, typ):
+    if typ is bool:
+        if isinstance(value, bool):
+            return value
+        return str(value).strip().lower() in ("1", "true", "yes", "on")
+    if typ is int:
+        return int(value)
+    if typ is float:
+        return float(value)
+    return str(value)
+
+
+def load(explicit_config=None, overrides=None):
+    """返回 (Settings, 来源说明)。来源说明用于 `office-asr config` 展示每项从哪来。"""
+    types = {f.name: f.type for f in fields(Settings)}
+    values = {f.name: getattr(Settings(), f.name) for f in fields(Settings)}
+    sources = {f.name: "默认" for f in fields(Settings)}
+
+    for cand in config_candidates(explicit_config):
+        if cand.is_file():
+            try:
+                with open(cand) as f:
+                    data = json.load(f)
+            except Exception as e:
+                raise SystemExit("配置文件 %s 解析失败：%s" % (cand, e))
+            for k, v in data.items():
+                if k in values:
+                    values[k] = _coerce(v, types[k])
+                    sources[k] = "配置文件 %s" % cand
+            break
+
+    for name in values:
+        env = os.environ.get(ENV_PREFIX + name.upper())
+        if env is not None and env != "":
+            values[name] = _coerce(env, types[name])
+            sources[name] = "环境变量 %s%s" % (ENV_PREFIX, name.upper())
+
+    for k, v in (overrides or {}).items():
+        if k in values and v is not None:
+            values[k] = _coerce(v, types[k])
+            sources[k] = "命令行"
+
+    return Settings(**values), sources

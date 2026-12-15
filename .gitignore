@@ -1,0 +1,22 @@
+# Local runtime data & voiceprints (NEVER commit)
+archive_data/
+speaker_bank.json
+office_asr.json
+*.wav
+*.opus
+*.mp3
+*.m4a
+*.log
+
+# Python environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+
+# OS & editor junk
+.DS_Store
+Thumbs.db

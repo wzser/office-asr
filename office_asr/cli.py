@@ -1,0 +1,254 @@
+# 命令行入口。
+import argparse
+import json
+import logging
+import sys
+from dataclasses import fields
+from pathlib import Path
+from urllib.parse import urlparse
+
+from . import __version__
+from .config import Settings, load
+
+# 暴露到命令行的配置项（其余项只能用配置文件或环境变量改）
+SETTING_FLAGS = [
+    ("device", str, "录音设备：名称关键字或编号（留空则交互式选择）"),
+    ("archive_root", str, "归档根目录"),
+    ("room_id", str, "房间标识，写进归档文件名和台账"),
+    ("endpoint", str, "转写服务端地址"),
+    ("asr_timeout_sec", int, "单次转写超时（秒）"),
+    ("host", str, "服务端监听地址"),
+    ("port", int, "服务端监听端口"),
+    ("compute_device", str, "计算设备：cpu / mps / cuda（留空自动判断）"),
+    ("bank_path", str, "声纹库文件路径（留空关闭跨片段 ID）"),
+    ("bank_match_thr", float, "声纹匹配阈值"),
+    ("diar_dist_thr", float, "说话人聚类距离阈值"),
+    ("max_segment_sec", float, "单段最长时长（秒）"),
+    ("silence_limit_sec", float, "连续静音多久封包（秒）"),
+    ("min_speech_sec", float, "短于多久的杂音丢弃（秒）"),
+    ("vad_threshold", float, "人声置信度阈值"),
+    ("log_level", str, "日志级别：DEBUG / INFO / WARNING"),
+    ("log_file", str, "日志文件路径（留空只输出到终端）"),
+]
+
+
+def _add_common(p):
+    p.add_argument("--config", help="配置文件路径（默认找 ./office_asr.json 和 ~/.config/office_asr/config.json）")
+    for name, typ, help_text in SETTING_FLAGS:
+        p.add_argument("--" + name.replace("_", "-"), dest=name, type=typ,
+                         default=None, help=help_text)
+    p.add_argument("--no-transcribe", dest="transcribe", action="store_false",
+                   default=None, help="只归档音频，不请求转写（弱机器或离线录音用）")
+
+
+def _settings(args):
+    overrides = {f.name: getattr(args, f.name, None) for f in fields(Settings)
+                 if hasattr(args, f.name)}
+    overrides = {k: v for k, v in overrides.items() if v is not None}
+    return load(getattr(args, "config", None), overrides)
+
+
+def _setup_logging(settings, status=None):
+    from .status import StatusAwareHandler
+    handlers = [StatusAwareHandler(sys.stdout, status=status)]
+    if settings.log_file:
+        Path(settings.log_file).expanduser().parent.mkdir(parents=True, exist_ok=True)
+        handlers.append(logging.FileHandler(settings.log_file, encoding="utf-8"))
+    logging.basicConfig(
+        level=getattr(logging, settings.log_level.upper(), logging.INFO),
+        format="%(asctime)s %(levelname)s %(message)s",
+        datefmt="%H:%M:%S", handlers=handlers, force=True)
+
+
+def _base_url(endpoint):
+    u = urlparse(endpoint)
+    return "%s://%s:%s" % (u.scheme or "http", u.hostname or "127.0.0.1", u.port or 8005)
+
+
+# ---------------------------------------------------------------- 子命令
+def cmd_run(args):
+    settings, _ = _settings(args)
+    from .status import StatusLine
+    status = StatusLine()
+    # 回放模式不需要实时状态行（文件是瞬间喂完的）
+    _setup_logging(settings, status=None if args.file else status)
+    from .capture import Capture
+    Capture(settings, replay_file=args.file,
+            auto_server=not args.no_auto_server, status=status).run()
+
+
+def cmd_serve(args):
+    settings, _ = _settings(args)
+    _setup_logging(settings)
+    from .server import serve
+    serve(settings)
+
+
+def cmd_transcribe(args):
+    settings, _ = _settings(args)
+    _setup_logging(settings)
+    if args.no_bank:
+        settings.bank_path = ""
+    from .transcribe import Transcriber
+    res = Transcriber(settings).transcribe(args.file)
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=1))
+        return
+    print(res["text"])
+    for s in res["sentences"]:
+        print("  [%s] %6.1fs %s" % (s["speaker"], s["start_ms"] / 1000.0, s["text"]))
+
+
+def cmd_devices(args):
+    from .devices import list_input_devices
+    devs = list_input_devices()
+    if not devs:
+        print("没有检测到音频输入设备")
+        return
+    for d in devs:
+        print("[%d] %s（%d 通道，%dHz）" % (
+            d["index"], d["name"], d["channels"], d["sample_rate"]))
+
+
+def cmd_speakers(args):
+    import requests
+    settings, _ = _settings(args)
+    base = _base_url(settings.endpoint)
+    try:
+        if args.reset:
+            requests.delete(base + "/speakers", timeout=30)
+            print("已清空声纹库")
+            return
+        r = requests.get(base + "/speakers", timeout=30).json()
+    except Exception as e:
+        raise SystemExit("连不上服务端 %s：%s" % (base, e))
+    if not r.get("enabled"):
+        print("服务端没有启用声纹库")
+        return
+    print("声纹库：%s，匹配阈值 %s，共 %d 个说话人" % (
+        r["path"], r["match_thr"], len(r["speakers"])))
+    for sp in r["speakers"]:
+        print("  spk_%-3d 累计 %6.1fs  命中 %3d 次  首次 %s  最近 %s" % (
+            sp["id"], sp["speech_sec"], sp["hits"], sp["first_seen"], sp["last_seen"]))
+
+
+def cmd_config(args):
+    settings, sources = _settings(args)
+    print("%-20s %-30s %s" % ("配置项", "当前值", "来源"))
+    for f in fields(Settings):
+        print("%-20s %-30s %s" % (f.name, getattr(settings, f.name), sources[f.name]))
+
+
+def cmd_doctor(args):
+    import importlib
+    settings, _ = _settings(args)
+    ok = True
+    print("office-asr %s   Python %s" % (__version__, sys.version.split()[0]))
+
+    print("\n依赖：")
+    for mod in ("torch", "torchaudio", "funasr", "sounddevice", "soundfile",
+                "silero_vad", "scipy", "sklearn", "fastapi", "uvicorn",
+                "requests", "imageio_ffmpeg"):
+        try:
+            m = importlib.import_module(mod)
+            print("  ✅ %-16s %s" % (mod, getattr(m, "__version__", "")))
+        except Exception as e:
+            print("  ❌ %-16s %s" % (mod, e))
+            ok = False
+
+    from .transcribe import pick_compute_device
+    from .archive import resolve_ffmpeg
+    from .capture import port_open
+    print("\n运行环境：")
+    print("  计算设备：%s" % pick_compute_device(settings.compute_device))
+    ff = resolve_ffmpeg()
+    print("  ffmpeg：%s" % (ff or "❌ 未找到（pip install imageio-ffmpeg）"))
+    if not ff:
+        ok = False
+    try:
+        from .devices import list_input_devices
+        devs = list_input_devices()
+        print("  输入设备 %d 个：%s" % (
+            len(devs), ", ".join("[%d] %s" % (d["index"], d["name"]) for d in devs) or "无"))
+    except Exception as e:
+        print("  ❌ 无法枚举音频设备：%s" % e)
+        print("     Linux 上需要系统 portaudio：apt install portaudio19-dev 或 libportaudio2")
+        ok = False
+
+    cache = Path.home() / ".cache" / "modelscope"
+    if cache.exists():
+        size = sum(f.stat().st_size for f in cache.rglob("*") if f.is_file())
+        print("  模型缓存：%s（%.1f GB）" % (cache, size / 1e9))
+    else:
+        print("  模型缓存：未下载，首次运行会从 ModelScope 拉约 2GB")
+
+    u = urlparse(settings.endpoint)
+    host, port = u.hostname or "127.0.0.1", u.port or 8005
+    print("  转写端点：%s（%s）" % (
+        settings.endpoint, "端口已开" if port_open(host, port) else "未启动，run 会自动拉起"))
+    if settings.bank_path:
+        p = Path(settings.bank_path).expanduser()
+        print("  声纹库：%s（%s）" % (p, "存在" if p.exists() else "尚未创建"))
+    else:
+        print("  声纹库：已关闭")
+
+    print("\n结论：%s" % ("环境可用" if ok else "有缺失项，见上面 ❌"))
+    return 0 if ok else 1
+
+
+# ---------------------------------------------------------------- 解析器
+def build_parser():
+    p = argparse.ArgumentParser(
+        prog="office-asr",
+        description="办公室持续录音 + 自动切片归档 + 说话人分离",
+        epilog="配置优先级：命令行 > 环境变量 OFFICE_ASR_* > 配置文件 > 默认值。"
+                "换机器时改配置文件或环境变量即可，不用动代码。")
+    p.add_argument("--version", action="version", version="office-asr " + __version__)
+    sub = p.add_subparsers(dest="command")
+
+    r = sub.add_parser("run", help="持续录音并归档（主命令）", parents=[])
+    r.add_argument("device_pos", nargs="?", help="录音设备：名称关键字或编号")
+    r.add_argument("--file", help="回放模式：用音频文件代替麦克风（不占设备）")
+    r.add_argument("--no-auto-server", action="store_true",
+                   help="本机没有转写服务时不自动拉起")
+    _add_common(r)
+    r.set_defaults(func=cmd_run)
+
+    s = sub.add_parser("serve", help="只启动 ASR 服务端")
+    _add_common(s)
+    s.set_defaults(func=cmd_serve)
+
+    t = sub.add_parser("transcribe", help="转写单个音频文件")
+    t.add_argument("file")
+    t.add_argument("--json", action="store_true", help="输出 JSON")
+    t.add_argument("--no-bank", action="store_true", help="不读写声纹库")
+    _add_common(t)
+    t.set_defaults(func=cmd_transcribe)
+
+    d = sub.add_parser("devices", help="列出音频输入设备")
+    d.set_defaults(func=cmd_devices)
+
+    sp = sub.add_parser("speakers", help="查看或清空声纹库")
+    sp.add_argument("--reset", action="store_true", help="清空声纹库")
+    _add_common(sp)
+    sp.set_defaults(func=cmd_speakers)
+
+    c = sub.add_parser("config", help="显示当前生效的配置及来源")
+    _add_common(c)
+    c.set_defaults(func=cmd_config)
+
+    dr = sub.add_parser("doctor", help="环境自检")
+    _add_common(dr)
+    dr.set_defaults(func=cmd_doctor)
+    return p
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not getattr(args, "command", None):
+        parser.print_help()
+        return 1
+    if getattr(args, "device_pos", None) and getattr(args, "device", None) is None:
+        args.device = args.device_pos
+    return args.func(args) or 0
