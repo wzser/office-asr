@@ -1,6 +1,7 @@
 # 归档：ffmpeg 解析、Opus 压缩、JSONL 台账写入。
 import json
 import logging
+import os
 import shutil
 import subprocess
 
@@ -31,6 +32,28 @@ def compress_to_opus(ffmpeg_bin, wav_path, opus_path, bitrate="24k"):
         check=True)
 
 
-def append_ledger(ledger_file, record):
-    with open(ledger_file, "a", encoding="utf-8") as f:
-        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+def append_ledger(ledger_file, record, *, offset=None):
+    line = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
+    if offset is None:
+        with open(ledger_file, "ab") as f:
+            f.write(line)
+        return
+
+    # 推送已记下这一次追加的位置。断电后只补未写完的尾部，不覆盖不相符的内容。
+    with open(ledger_file, "a+b") as f:
+        if f.tell() < offset:
+            raise OSError("台账长度小于写入断点")
+        f.seek(offset)
+        written = f.read(len(line))
+        if not line.startswith(written):
+            raise OSError("台账写入断点与待归档记录冲突")
+        if len(written) < len(line):
+            f.write(line[len(written):])
+        f.flush()
+        os.fsync(f.fileno())
+    if os.name == "posix":
+        fd = os.open(ledger_file.parent, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)

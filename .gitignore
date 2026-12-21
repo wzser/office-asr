@@ -1,5 +1,6 @@
 # Local runtime data & voiceprints (NEVER commit)
 archive_data/
+push_state/
 speaker_bank.json
 office_asr.json
 *.wav

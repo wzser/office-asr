@@ -68,13 +68,15 @@ def ensure_local_server(settings, wait_sec=240):
     # （比如 --bank-path 不传的话，测试声纹会写进正式的声纹库）
     cfg_path = log_dir / "server_config.json"
     with open(cfg_path, "w", encoding="utf-8") as f:
-        json.dump(asdict(settings), f, ensure_ascii=False, indent=1)
+        server_settings = {k: v for k, v in asdict(settings).items() if not k.startswith("push_")}
+        json.dump(server_settings, f, ensure_ascii=False, indent=1)
     log.info("本机 %s:%s 没有服务，正在拉起（日志：%s）...", host, port, log_path)
     log_file = open(log_path, "a", encoding="utf-8")
     proc = subprocess.Popen(
         [sys.executable, "-m", "office_asr", "serve", "--config", str(cfg_path),
          "--host", host, "--port", str(port)],
-        stdout=log_file, stderr=subprocess.STDOUT)
+        stdout=log_file, stderr=subprocess.STDOUT,
+        env={k: v for k, v in os.environ.items() if not k.startswith("OFFICE_ASR_PUSH_")})
     t0 = time.time()
     while time.time() - t0 < wait_sec:
         if proc.poll() is not None:
@@ -102,6 +104,13 @@ class Capture:
         self.stop = threading.Event()
         self.vad = None
         self.ffmpeg = resolve_ffmpeg()
+        self.pusher = None
+        if settings.transcribe and any((settings.push_endpoint_id, settings.push_url, settings.push_token)):
+            from .push import Pusher, push_configured
+            if push_configured(settings):
+                self.pusher = Pusher(settings)
+            else:
+                log.warning("推送配置不全，仅归档到本机")
 
         chunk_sec = settings.chunk_samples / settings.sample_rate
         self.max_silence_chunks = int(settings.silence_limit_sec / chunk_sec)
@@ -158,6 +167,12 @@ class Capture:
         ledger = date_dir / "transcripts.jsonl"
 
         audio_np = np.concatenate(frames, axis=0)
+        replay_id = None
+        if self.pusher is not None and self.replay_file is not None:
+            replay_id = self.pusher.replay_id(self.replay_file, audio_np)
+            if self.pusher.queue.item(replay_id):
+                log.info("该文件分段已有归档，保留原编号和推送进度")
+                return
         sf.write(str(tmp_wav), audio_np, s.sample_rate)
         peak_db = 20 * math.log10(max(float(np.abs(audio_np).max()), 1e-9))
         rms_db = 20 * math.log10(max(float(np.sqrt(np.mean(audio_np ** 2))), 1e-9))
@@ -189,7 +204,14 @@ class Capture:
                     return
                 record["full_text"] = text
                 record["utterances"] = asr.get("sentences", [])
-            append_ledger(ledger, record)
+            if self.pusher is not None:
+                if replay_id:
+                    record["segment_id"] = replay_id
+                # 采集时钟来自本机 datetime.now()，先还原真实瞬间再转为业务时区。
+                if not self.pusher.archive_record(ledger, record, start_dt.astimezone(), end_dt.astimezone()):
+                    return
+            else:
+                append_ledger(ledger, record)
             self.archived += 1
             log.info("✅ 已归档 %s~%s（%.1fs）",
                      start_dt.strftime("%H:%M:%S"), end_dt.strftime("%H:%M:%S"),
@@ -508,6 +530,8 @@ class Capture:
 
         worker = threading.Thread(target=self._worker, daemon=True)
         worker.start()
+        if self.pusher is not None:
+            self.pusher.start()
         handlers = {sig: signal.signal(sig, on_signal) for sig in (signal.SIGINT, signal.SIGTERM)}
         fatal = None
         try:
@@ -521,6 +545,8 @@ class Capture:
             self.worker_q.put(None)
             self.worker_q.join()
             worker.join()
+            if self.pusher is not None:
+                self.pusher.stop()
             try:
                 if server_proc is not None:
                     server_proc.terminate()

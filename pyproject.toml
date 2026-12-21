@@ -19,6 +19,7 @@ dependencies = [
   "sounddevice",
   "soundfile",
   "requests",
+  "tzdata",
   "silero-vad",
   "imageio-ffmpeg",
   "scipy",

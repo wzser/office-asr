@@ -18,6 +18,11 @@ SETTING_FLAGS = [
     ("archive_root", str, "归档根目录"),
     ("room_id", str, "房间标识，写进归档文件名和台账"),
     ("endpoint", str, "转写服务端地址"),
+    ("push_url", str, "落盘后文字稿推送地址（留空关闭）"),
+    ("push_endpoint_id", str, "推送接入点标识"),
+    ("push_timezone", str, "录制开始时间换算时区"),
+    ("push_timeout_sec", float, "单次推送超时（秒）"),
+    ("push_retry_sec", float, "推送失败重试间隔（秒）"),
     ("asr_timeout_sec", int, "单次转写超时（秒）"),
     ("host", str, "服务端监听地址"),
     ("port", int, "服务端监听端口"),
@@ -83,8 +88,13 @@ def cmd_run(args):
     # 回放模式不需要实时状态行（文件是瞬间喂完的）
     _setup_logging(settings, status=None if args.file else status)
     from .capture import Capture
-    Capture(settings, replay_file=args.file,
-            auto_server=not args.no_auto_server, status=status).run()
+    capture = Capture(settings, replay_file=args.file,
+                      auto_server=not args.no_auto_server, status=status)
+    if args.resume_push:
+        if capture.pusher is None:
+            raise SystemExit("恢复推送需要启用转写并配齐推送地址、接入点及凭证")
+        capture.pusher.queue.set_halted(False)
+    capture.run()
 
 
 def cmd_serve(args):
@@ -146,7 +156,10 @@ def cmd_config(args):
     settings, sources = _settings(args)
     print("%-20s %-30s %s" % ("配置项", "当前值", "来源"))
     for f in fields(Settings):
-        print("%-20s %-30s %s" % (f.name, getattr(settings, f.name), sources[f.name]))
+        value = getattr(settings, f.name)
+        if f.name == "push_token" and value:
+            value = "***"
+        print("%-20s %-30s %s" % (f.name, value, sources[f.name]))
 
 
 def cmd_doctor(args):
@@ -219,6 +232,7 @@ def build_parser():
     r = sub.add_parser("run", help="持续录音并归档（主命令）", parents=[])
     r.add_argument("device_pos", nargs="?", help="录音设备：名称关键字或编号")
     r.add_argument("--file", help="回放模式：用音频文件代替麦克风（不占设备）")
+    r.add_argument("--resume-push", action="store_true", help="修正鉴权配置后恢复该接入点的待送队列")
     r.add_argument("--no-auto-server", action="store_true",
                    help="本机没有转写服务时不自动拉起")
     _add_common(r)

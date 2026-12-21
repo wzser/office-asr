@@ -8,7 +8,7 @@
 #   5. 命令行同名参数
 import json
 import os
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 
 ENV_PREFIX = "OFFICE_ASR_"
@@ -50,6 +50,13 @@ class Settings:
     endpoint: str = "http://127.0.0.1:8005/transcribe"
     asr_timeout_sec: int = 600
     transcribe: bool = True        # False = 只归档音频，不请求转写
+    # ---- 落盘后推送（默认关闭，配齐地址、凭证和接入点后才发送）
+    push_url: str = ""             # 单一推送目标；后续双路通过队列 targets 替换，不写死
+    push_token: str = field(default="", repr=False)  # 仅采集端读取，不写入日志
+    push_endpoint_id: str = ""     # 接入点标识
+    push_timezone: str = "Asia/Shanghai"  # 录制开始时间换算时区
+    push_timeout_sec: float = 5.0  # 单次推送超时（秒）
+    push_retry_sec: float = 2.0    # 失败后重试间隔（秒）
     # ---- 服务端
     host: str = "127.0.0.1"
     port: int = 8005

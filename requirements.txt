@@ -15,6 +15,7 @@ python-multipart
 sounddevice==0.5.6
 soundfile==0.13.1
 requests
+tzdata
 silero-vad==6.3
 imageio-ffmpeg==0.6.0
 scipy

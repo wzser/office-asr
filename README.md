@@ -130,6 +130,7 @@ office-asr run MCP01
 |---|---|
 | `office-asr run [设备名或编号]` | 主命令：持续监听、自动切片、转写并归档 |
 | `office-asr run --file demo.wav` | 回放模式：用音频文件代替麦克风走完整流程，方便调试参数 |
+| `office-asr run --resume-push` | 修正接入点或推送凭证后，恢复该点因 401/403 暂停的队列 |
 | `office-asr run --no-transcribe` | 只录音切片并压成 Opus 归档，不做转写（离线/弱机适用） |
 | `office-asr serve --host 0.0.0.0 --port 8005` | 单独启动 HTTP 转写与声纹服务（可加 `--hotwords` / `--hotwords-file` / `--terms-file` / `--no-normalize`） |
 | `office-asr transcribe audio.wav` | 单次转写一个音频文件（加 `--json` 输出 JSON，加 `--no-bank` 不读写声纹库） |
@@ -150,12 +151,21 @@ office-asr run MCP01 --endpoint http://192.168.1.10:8005/transcribe
 
 ---
 
+## 可选的录音库文字推送
+
+默认仅本机归档。需要送稿时，在录音端设置 `push_url`、`push_endpoint_id` 和 `push_token`，或对应的 `OFFICE_ASR_PUSH_URL`、`OFFICE_ASR_PUSH_ENDPOINT_ID` 和 `OFFICE_ASR_PUSH_TOKEN` 环境变量。凭证只通过私有配置文件或环境变量提供，`office-asr config` 遮盖其值。地址使用接收方提供的完整接入点 URL。配置不全或启用 `--no-transcribe` 时不会发稿。
+
+每段有效转写落盘后按原序异步送出。单句短答保留，空转写与原有短杂音过滤不变。断网或接收端重启期间录音继续，重启同一归档目录和接入点后续送未确认项。请将 `push_state/` 与台账放在同一持久卷上，勿单独删除或替换队列。手动 `run --file` 复用相同配置。同一归档目录和接入点再次回放相同文件、相同切片时沿用原号，不自动扫描旧稿。
+
+接收端须逐段返回匹配的接入点、原编号以及明确的首次写入或同内容重复结果。仅返回 `inserted` 的旧接口不会推进游标。详见[报文与重试规则](docs/device-push.md)和[双容器隔离回放计划](docs/isolated-replay.md)。
+
 ## 归档长什么样
 
 默认按天存放在 `archive_data/` 下：
 
 ```text
 archive_data/
+├── push_state/                    # 启用文字推送时的持久队列和写入断点
 └── 2026-12-15/
     ├── transcripts.jsonl          # 当天全部转写台账（每行一个 JSON 片段）
     ├── audio/
@@ -163,13 +173,18 @@ archive_data/
     └── discarded/                 # VAD 误触发但转写为空的噪声音频（留底排查用）
 ```
 
-`transcripts.jsonl` 中每一行是一段对话：
+`transcripts.jsonl` 中每一行是一段对话。以下示例开启了推送。关闭时不添加 `segment_id`、`endpoint_id`、`timezone`、`start_ms` 和 `end_ms`，起止时间沿用本地格式。
 
 ```json
 {
   "room_id": "office",
-  "start_time": "2026-12-15T10:15:02.123456",
-  "end_time": "2026-12-15T10:17:34.654321",
+  "segment_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "endpoint_id": "11111111-1111-4111-8111-111111111111",
+  "timezone": "Asia/Shanghai",
+  "start_time": "2026-12-15T10:15:02.123+08:00",
+  "end_time": "2026-12-15T10:17:34.654+08:00",
+  "start_ms": 1797300902123,
+  "end_ms": 1797301054654,
   "duration_sec": 152.53,
   "audio_file": "archive_data/2026-12-15/audio/office_101502_101734.opus",
   "full_text": "这个需求我们今天下午先把方案定下来，没问题明天就开始做。",
@@ -211,6 +226,9 @@ archive_data/
 | `normalize` | `true` | 写入前开启中英补空格 + 术语表规整（加 `--no-normalize` 关闭） |
 | `terms_file` | `office_asr_terms.txt` | 术语规整表路径（每行 `原词 => 目标词`，仓库已自带通用缩写表） |
 | `opus_bitrate` | `24k` | 归档音频码率，清晰人声兼顾极小体积 |
+| `push_url` / `push_token` / `push_endpoint_id` | 空 | 落盘后把有效文字稿推到录音库接入点；三项都配齐才发送。推送不含音频和本地路径 |
+| `push_timezone` | `Asia/Shanghai` | 把录制开始/结束时间换成带时区的毫秒时间戳 |
+| `push_timeout_sec` / `push_retry_sec` | `5.0` / `2.0` | 单次推送超时与失败重试间隔。断网时录音落盘不停，恢复后按原编号顺序补推 |
 
 如果你改了配置文件，随时跑 `office-asr config` 核对最终生效值和来源。
 
