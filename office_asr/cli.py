@@ -153,18 +153,30 @@ def cmd_speakers(args):
 
 
 def cmd_config(args):
+    from .push import redact_endpoint_id, redact_push_url
     settings, sources = _settings(args)
     print("%-20s %-30s %s" % ("配置项", "当前值", "来源"))
     for f in fields(Settings):
         value = getattr(settings, f.name)
         if f.name == "push_token" and value:
             value = "***"
+        elif f.name == "push_url" and value:
+            value = redact_push_url(value, secret=settings.push_token)
+        elif f.name == "push_endpoint_id" and value:
+            value = redact_endpoint_id(value, secret=settings.push_token)
         print("%-20s %-30s %s" % (f.name, value, sources[f.name]))
 
 
 def _doctor_push(settings):
     import sqlite3
-    from .push import probe_push, read_queue_status, redact_push_url, resolve_push_endpoint_id
+    from .push import (
+        probe_push,
+        read_queue_status,
+        redact_endpoint_id,
+        redact_push_url,
+        resolve_push_config,
+        resolve_push_endpoint_id,
+    )
 
     print("\n文字稿推送：")
     has_url = bool((settings.push_url or "").strip())
@@ -183,19 +195,19 @@ def _doctor_push(settings):
         print("  ❌ 配置不全（需提供 push_url 和 push_token；接入点可由标准 URL 自动解析或显式配置）")
         return False
     try:
-        endpoint_id = resolve_push_endpoint_id(settings.push_url, settings.push_endpoint_id)
+        cfg = resolve_push_config(settings)
     except ValueError as e:
         print("  ❌ 推送配置无效：%s" % e)
         return False
 
-    print("  目标：%s" % redact_push_url(settings.push_url, secret=settings.push_token))
-    print("  接入点：%s" % endpoint_id)
+    print("  目标：%s" % redact_push_url(cfg.url, secret=cfg.token))
+    print("  接入点：%s" % redact_endpoint_id(cfg.endpoint_id, secret=cfg.token))
 
     ok = True
     try:
-        state = read_queue_status(settings.path("archive_root"), endpoint_id)
-    except sqlite3.Error as e:
-        print("  ❌ 队列读取失败：%s（%s）" % (type(e).__name__, e))
+        state = read_queue_status(settings.path("archive_root"), cfg.endpoint_id)
+    except (sqlite3.Error, OSError) as e:
+        print("  ❌ 队列读取失败：%s" % type(e).__name__)
         ok = False
     else:
         if not state["exists"]:

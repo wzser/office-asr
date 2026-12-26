@@ -2,10 +2,13 @@
 import contextlib
 import io
 import json
+import os
+import sqlite3
 import tempfile
 import threading
 import time
 import unittest
+from contextlib import closing
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -20,8 +23,10 @@ from office_asr.push import (
     push_configured,
     read_queue_status,
     receipt_matches,
+    redact_endpoint_id,
     redact_location,
     redact_push_url,
+    resolve_push_config,
     resolve_push_endpoint_id,
     stamp_record,
     to_epoch_ms,
@@ -39,9 +44,11 @@ class IsolatedReceiver:
         self.token = token
         self.records = []
         self.attempts = []
+        self.requests = []
         self.drop_ack = False
         self.status_code = 200
         self.response_body = None
+        self.response_headers = {}
         self.lock = threading.Lock()
         outer = self
 
@@ -53,6 +60,8 @@ class IsolatedReceiver:
                 length = int(self.headers.get("Content-Length", "0"))
                 raw = self.rfile.read(length)
                 auth = self.headers.get("Authorization", "")
+                with outer.lock:
+                    outer.requests.append({"path": self.path, "auth": auth})
                 if self.headers.get_content_type() != "application/json":
                     self.send_error(415)
                     return
@@ -64,13 +73,16 @@ class IsolatedReceiver:
                 body = json.loads(raw.decode("utf-8"))
                 with outer.lock:
                     outer.attempts.append(body)
-                    prior = next((row for row in outer.records
-                                  if row["endpoint_id"] == body["endpoint_id"]
-                                  and row["external_uid"] == body["external_uid"]), None)
-                    drop = outer.drop_ack
                     code = outer.status_code
                     custom = outer.response_body
-                    if code == 200 and custom is None:
+                    extra_headers = dict(outer.response_headers)
+                    prior = None
+                    if body:
+                        prior = next((row for row in outer.records
+                                      if row["endpoint_id"] == body["endpoint_id"]
+                                      and row["external_uid"] == body["external_uid"]), None)
+                    drop = outer.drop_ack
+                    if code == 200 and custom is None and body:
                         if prior is None:
                             outer.records.append(body)
                         elif prior != body:
@@ -87,6 +99,8 @@ class IsolatedReceiver:
                 self.send_response(code)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(data)))
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
                 self.end_headers()
                 self.wfile.write(data)
 
@@ -639,7 +653,16 @@ class PushContractTest(unittest.TestCase):
         bad_urls = [
             "",
             "ftp://nas.example.com/local-audio-archive/push/" + ep,
+            "https://user:pass@nas.example.com/local-audio-archive/push/" + ep,
+            "https://@nas.example.com/local-audio-archive/push/" + ep,
+            "https://nas.example.com:noport/local-audio-archive/push/" + ep,
+            "https://nas.example.com:65536/local-audio-archive/push/" + ep,
+            "https://nas.example.com:0/local-audio-archive/push/" + ep,
+            "https://nas.example.com/\u3000/local-audio-archive/push/" + ep,
+            "https://nas.example.com/<tag>/local-audio-archive/push/" + ep,
             "https://nas.example.com/other/path/" + ep,
+            "https://nas.example.com/local-audio-archive/push",
+            "https://nas.example.com/um11/local-audio-archive/push",
             "https://nas.example.com/local-audio-archive/push/",
             "https://nas.example.com/local-audio-archive/push/" + ep + "/",
             "https://nas.example.com/local-audio-archive/push/" + ep + "/extra",
@@ -654,13 +677,15 @@ class PushContractTest(unittest.TestCase):
             "https://nas.example.com//local-audio-archive/push/" + ep,
             "https://nas.example.com/local-audio-archive/push/bad$id",
             "https://nas.example.com/local-audio-archive/push/ep..1",
+            "https://nas.example.com/local-audio-archive/push/_room",
             "https://nas.example.com/local-audio-archive/push/a/local-audio-archive/push/b",
             "https://nas.example.com/local-audio-archive/push\\/" + ep,
         ]
         for url in bad_urls:
             with self.subTest(url=url):
-                with self.assertRaises(ValueError):
+                with self.assertRaises(ValueError) as ctx:
                     resolve_push_endpoint_id(url, "")
+                self.assertIsNone(ctx.exception.__cause__)
                 settings = Settings(
                     archive_root=str(self.root),
                     push_url=url,
@@ -669,17 +694,103 @@ class PushContractTest(unittest.TestCase):
                 )
                 self.assertFalse(push_configured(settings))
 
-        # 显式传入带标准路径但含查询串的 URL 同样报错
-        with self.assertRaises(ValueError):
-            resolve_push_endpoint_id(
-                "https://nas.example.com/local-audio-archive/push/" + ep + "?a=1", ep
-            )
+        # 显式传入 ID 时，标准路径缺末段、查询串、userinfo、畸形主机也一律拒绝且不回显敏感片段
+        for url in (
+            "https://nas.example.com/local-audio-archive/push",
+            "https://nas.example.com/um11/local-audio-archive/push",
+            "https://nas.example.com/local-audio-archive/push/" + ep + "?a=1",
+            "https://secretuser:secretpass@nas.example.com/push",
+            "https://secretuser:secretpass@nas：8080/push",
+        ):
+            with self.subTest(explicit_url=url):
+                with self.assertRaises(ValueError) as ctx:
+                    resolve_push_endpoint_id(url, ep)
+                self.assertIsNone(ctx.exception.__cause__)
+                self.assertNotIn("secretuser", str(ctx.exception))
+                self.assertNotIn("secretpass", str(ctx.exception))
+                self.assertNotIn(ep, str(ctx.exception))
+
+        # 全角冒号等畸形 URL 经 redact_push_url / doctor 处理不得回显 userinfo
+        malformed = "https://secretuser:secretpass@nas：8080/local-audio-archive/push/" + ep
+        self.assertNotIn("secretuser", redact_push_url(malformed))
+        self.assertNotIn("secretpass", redact_push_url(malformed))
+
+    def test_whitespace_normalization_and_userinfo_config_redaction(self):
+        from office_asr import capture, cli
+        ep = FIXTURE["endpoint_a"]
+        token = FIXTURE["token"]
+        receiver = self.start_receiver()
+        clean_path = "/um11/local-audio-archive/push/" + ep
+        clean_url = receiver.url.replace("/push", clean_path)
+        padded = Settings(
+            archive_root=str(self.root),
+            room_id="office",
+            transcribe=True,
+            push_url="  " + clean_url + "  ",
+            push_token="  " + token + "  ",
+            push_endpoint_id="  ",
+            push_timeout_sec=1.0,
+            push_retry_sec=0.05,
+        )
+        cfg = resolve_push_config(padded)
+        self.assertEqual((cfg.url, cfg.token, cfg.endpoint_id), (clean_url, token, ep))
+        # probe 与实际发送均使用规范化后的 url 与 token（无 %20、无 401 paused）
+        receiver.status_code = 400
+        res = probe_push(padded)
+        self.assertTrue(res["ok"])
+        self.assertEqual(receiver.requests[-1], {"path": clean_path, "auth": "Bearer " + token})
+
+        receiver.status_code = 200
+        pusher = Pusher(padded)
+        record = self.stamped("valid_dialogue", endpoint_id=ep)
+        pusher.enqueue_record(record)
+        self.assertTrue(pusher.pump_once())
+        self.assertEqual(receiver.requests[-1], {"path": clean_path, "auth": "Bearer " + token})
+        self.assertFalse(pusher.queue.halted)
+
+        # repr(settings) 与 config 输出均不得泄露 URL（userinfo/query）与 token 或与 token 相同的 endpoint_id
+        secret_url = "https://u:" + token + "@nas.example.com/local-audio-archive/push/" + ep + "?k=" + token
+        leaky = Settings(archive_root=str(self.root), push_url=secret_url, push_token=token, push_endpoint_id=token)
+        self.assertNotIn(token, repr(leaky))
+        self.assertNotIn("secret", repr(leaky))
+        self.assertEqual(redact_endpoint_id(token, secret=token), "***")
+        cfg_file = self.root / "leaky.json"
+        cfg_file.write_text(json.dumps({
+            "push_url": secret_url,
+            "push_token": token,
+            "push_endpoint_id": token,
+        }), encoding="utf-8")
+        out = io.StringIO()
+        with patch.dict(os.environ, {"HOME": str(self.root)}, clear=True), contextlib.redirect_stdout(out):
+            cli.main(["config", "--config", str(cfg_file)])
+        self.assertNotIn(token, out.getvalue())
+
+        # userinfo URL 与内部空白 token 在 Capture 初始化时直接中止
+        with patch.object(capture, "resolve_ffmpeg", return_value=None):
+            with self.assertRaises(ValueError):
+                capture.Capture(Settings(
+                    archive_root=str(self.root),
+                    transcribe=True,
+                    push_url="http://user:pass@127.0.0.1:9/push",
+                    push_token=token,
+                    push_endpoint_id=ep,
+                ), auto_server=False)
+            with self.assertRaises(ValueError):
+                capture.Capture(Settings(
+                    archive_root=str(self.root),
+                    transcribe=True,
+                    push_url=clean_url,
+                    push_token="bad token",
+                    push_endpoint_id="",
+                ), auto_server=False)
 
     def test_mismatched_explicit_endpoint_id_aborts_startup(self):
         from office_asr import capture
         url = "https://nas.example.com/um11/local-audio-archive/push/" + FIXTURE["endpoint_a"]
-        with self.assertRaises(ValueError):
+        with self.assertRaises(ValueError) as ctx:
             resolve_push_endpoint_id(url, FIXTURE["endpoint_b"])
+        self.assertNotIn(FIXTURE["endpoint_a"], str(ctx.exception))
+        self.assertNotIn(FIXTURE["endpoint_b"], str(ctx.exception))
         settings = Settings(
             archive_root=str(self.root),
             transcribe=True,
@@ -699,14 +810,14 @@ class PushContractTest(unittest.TestCase):
         token = FIXTURE["token"]
         settings = Settings(
             archive_root=str(self.root),
-            push_url="https://user:pass@nas.example.com:8443/um11/local-audio-archive/push/" + ep,
+            push_url="https://nas.example.com:8443/um11/local-audio-archive/push/" + ep,
             push_token=token,
             push_endpoint_id="",
             push_timeout_sec=0.5,
             push_retry_sec=0.5,
         )
         self.assertEqual(
-            redact_push_url(settings.push_url, secret=token),
+            redact_push_url("https://user:pass@nas.example.com:8443/um11/local-audio-archive/push/" + ep, secret=token),
             "https://nas.example.com:8443/um11/local-audio-archive/push",
         )
         pusher = Pusher(settings)
@@ -722,7 +833,6 @@ class PushContractTest(unittest.TestCase):
         self.assertIn("pending=1", text)
         self.assertIn("halted=True", text)
         self.assertNotIn(token, text)
-        self.assertNotIn("user:pass", text)
         self.assertNotIn("今天下午先把方案定下来", text)
 
     def test_redirect_mismatch_and_conflict_diagnostic_logs(self):
@@ -735,16 +845,26 @@ class PushContractTest(unittest.TestCase):
 
         self.assertEqual(
             redact_location("https://user:pw@sso.example.com:9443/login?next=/a&tok=" + token + "#h", secret=token),
-            "sso.example.com:9443/login",
+            "https://sso.example.com:9443/login",
         )
-        self.assertEqual(redact_location("/auth/login?from=push", secret=token), "/auth/login")
+        self.assertEqual(
+            redact_location("https://sso.example.com/login;jsessionid=TEMP123?next=other", secret=token),
+            "https://sso.example.com/***",
+        )
+        self.assertEqual(
+            redact_location("https://sso.example.com/sso/ticket/TEMP123", secret=token),
+            "https://sso.example.com/sso/***",
+        )
+        self.assertEqual(redact_location("/auth/login?from=push", secret=token), "/auth/***")
+        self.assertEqual(redact_location("/login?from=push", secret=token), "/login")
+        self.assertEqual(redact_location("http://127.0.0.1:SYNTHETIC/login?next=HIDDEN", secret=token), "(无效 Location)")
         self.assertEqual(redact_location("", secret=token), "(无 Location)")
 
-        # 301/302/303/307/308 重定向警告（脱敏 Location，无 token / 正文）
+        # 301/302/303/307/308 重定向警告（仅 scheme://host[:port] + 极简静态首段，无参数/动态段/token/正文）
         for code in (301, 302, 303, 307, 308):
             reply = Mock(
                 status_code=code,
-                headers={"Location": "https://user:pw@sso.example.com/login?token=" + token + "&next=/x#f"},
+                headers={"Location": "https://user:pw@sso.example.com/sso/ticket/TEMP123;jsessionid=SID?token=" + token + "#f"},
             )
             with self.subTest(redirect=code), \
                  patch("requests.Session.post", return_value=reply), \
@@ -752,20 +872,39 @@ class PushContractTest(unittest.TestCase):
                 self.assertFalse(pusher.pump_once())
             joined = "\n".join(logs.output)
             self.assertIn("HTTP %d" % code, joined)
-            self.assertIn("sso.example.com/login", joined)
+            self.assertIn("https://sso.example.com/sso/***", joined)
             self.assertIn("反向代理登录门拦截", joined)
             self.assertIn("POST .../local-audio-archive/push/*", joined)
             self.assertIn("Authorization", joined)
             self.assertNotIn(token, joined)
             self.assertNotIn("user:pw", joined)
-            self.assertNotIn("next=/x", joined)
+            self.assertNotIn("TEMP123", joined)
+            self.assertNotIn("jsessionid", joined)
+            self.assertNotIn("SID", joined)
             self.assertNotIn(record["full_text"], joined)
 
-        # 回执字段不匹配：输出脱敏顶层 keys 列表（非 dict 输出类型名）
+        # 真实回环返回畸形 302 Location 端口：pump_once 与 probe_push 均不崩溃且不泄露 SYNTHETIC/HIDDEN
+        receiver = self.start_receiver()
+        receiver.status_code = 302
+        receiver.response_headers = {"Location": "http://127.0.0.1:SYNTHETIC/login?next=HIDDEN"}
+        self.settings.push_url = receiver.url.replace("/push", "/um11/local-audio-archive/push/" + ep)
+        with self.assertLogs("office_asr.push", level="WARNING") as logs:
+            self.assertFalse(pusher.pump_once())
+        joined = "\n".join(logs.output)
+        self.assertNotIn("SYNTHETIC", joined)
+        self.assertNotIn("HIDDEN", joined)
+        self.assertEqual(pusher.queue.cursor_seq, 0)
+        bad_probe = probe_push(self.settings)
+        self.assertFalse(bad_probe["ok"])
+        self.assertNotIn("SYNTHETIC", bad_probe["summary"])
+        self.assertNotIn("HIDDEN", bad_probe["summary"])
+        self.settings.push_url = "https://nas.example.com/um11/local-audio-archive/push/" + ep
+
+        # 回执字段不匹配：仅输出契约字段名集合与未知键数，严禁打印恶意转写正文顶层键
         for body, expected in (
-            ({"inserted": 1, "unexpected": record["full_text"]}, "keys=['inserted', 'unexpected']"),
+            ({"inserted": 1, record["full_text"]: "x"}, "known_keys=['inserted'], unknown_keys=1"),
             ({"endpoint_id": ep, "external_uid": record["segment_id"], "status": "conflict"},
-             "keys=['endpoint_id', 'external_uid', 'status']"),
+             "known_keys=['endpoint_id', 'external_uid', 'status'], unknown_keys=0"),
             (["bad", record["full_text"]], "type=list"),
             (None, "type=NoneType"),
         ):
@@ -794,7 +933,24 @@ class PushContractTest(unittest.TestCase):
         self.assertEqual(pusher.queue.cursor_seq, 0)
         self.assertEqual(pusher.queue.next_sendable()["external_uid"], record["segment_id"])
 
+    def test_ack_log_with_pending_review_gap_keeps_cursor(self):
+        ep = FIXTURE["endpoint_a"]
+        receiver = self.start_receiver()
+        self.settings.push_url = receiver.url.replace("/push", "/um11/local-audio-archive/push/" + ep)
+        pusher = Pusher(self.settings)
+        first = self.stamped("valid_short_answer", endpoint_id=ep)
+        second = self.stamped("valid_dialogue", endpoint_id=ep)
+        pusher.enqueue_record(first)
+        pusher.enqueue_record(second)
+        receiver.response_body = {"endpoint_id": ep, "external_uid": first["segment_id"], "status": "pending_review"}
+        self.assertTrue(pusher.pump_once())
+        receiver.response_body = None
+        with self.assertLogs("office_asr.push", level="INFO") as logs:
+            self.assertTrue(pusher.pump_once())
+        self.assertIn("已推送分段 %s（inserted=1，cursor=0）" % second["segment_id"][:8], "\n".join(logs.output))
+
     def test_doctor_push_unconfigured_and_readonly_queue_and_probe_branches(self):
+        import builtins
         import requests
         from office_asr import cli
 
@@ -818,7 +974,7 @@ class PushContractTest(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("❌", text)
 
-        # 接入点不一致分支
+        # 接入点不一致分支（不回显原始 ID）
         mismatch = Settings(
             archive_root=str(self.root),
             push_url="https://nas.example.com/um11/local-audio-archive/push/" + FIXTURE["endpoint_a"],
@@ -828,6 +984,8 @@ class PushContractTest(unittest.TestCase):
         ok, text = run_doctor_push(mismatch)
         self.assertFalse(ok)
         self.assertIn("不一致", text)
+        self.assertNotIn(FIXTURE["endpoint_a"], text)
+        self.assertNotIn(FIXTURE["endpoint_b"], text)
 
         # 只读检查：无队列目录时不创建目录
         ep = FIXTURE["endpoint_a"]
@@ -842,7 +1000,7 @@ class PushContractTest(unittest.TestCase):
                          {"exists": False, "pending": 0, "pending_review": 0, "halted": False})
         self.assertFalse((self.root / "push_state").exists())
 
-        # 写入合成队列状态以验证只读统计
+        # 写入合成队列状态并切换为 WAL 模式关闭，验证只读检测不创建 -wal/-shm 且不改主库字节和 mtime
         q = PushQueue(self.root, ep)
         r1 = self.stamped("valid_short_answer", endpoint_id=ep)
         r2 = self.stamped("valid_dialogue", endpoint_id=ep)
@@ -850,22 +1008,33 @@ class PushContractTest(unittest.TestCase):
         q.enqueue(build_payload(r2))
         q.mark_pending_review(r1["segment_id"], "归属待核")
         q.set_halted(True)
+        db_path = self.root / "push_state" / "queue.sqlite3"
+        with closing(sqlite3.connect(db_path)) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+        before_files = sorted(p.name for p in db_path.parent.iterdir())
+        before_bytes = db_path.read_bytes()
+        before_mtime = db_path.stat().st_mtime_ns
+        self.assertEqual(before_files, ["queue.sqlite3"])
         self.assertEqual(read_queue_status(self.root, ep),
                          {"exists": True, "pending": 1, "pending_review": 1, "halted": True})
+        self.assertEqual(sorted(p.name for p in db_path.parent.iterdir()), before_files)
+        self.assertEqual(db_path.read_bytes(), before_bytes)
+        self.assertEqual(db_path.stat().st_mtime_ns, before_mtime)
 
         # 探针各状态码与网络/TLS 异常分支
         cases = [
-            (Mock(status_code=400, headers={}), True, "✅", "连通且鉴权通过"),
+            (Mock(status_code=400, headers={}), True, "✅", "先鉴权再拒绝空正文的约定接收端"),
             (Mock(status_code=401, headers={}), False, "❌", "密钥无效或接入点停用"),
             (Mock(status_code=403, headers={}), False, "❌", "密钥无效或接入点停用"),
-            (Mock(status_code=302, headers={"Location": "https://sso.example.com/login?tok=" + FIXTURE["token"]}),
-             False, "❌", "sso.example.com/login"),
+            (Mock(status_code=302, headers={"Location": "https://sso.example.com/login;jsessionid=TEMP123?tok=" + FIXTURE["token"]}),
+             False, "❌", "https://sso.example.com/***"),
             (Mock(status_code=404, headers={}), False, "❌", "路径或方法未放行"),
             (Mock(status_code=405, headers={}), False, "❌", "路径或方法未放行"),
             (Mock(status_code=200, headers={}), False, "❌", "非预期状态"),
             (requests.exceptions.SSLError("cert fail"), False, "❌", "TLS"),
             (requests.exceptions.ConnectionError("refused"), False, "❌", "连接失败"),
             (requests.exceptions.Timeout("timed out"), False, "❌", "超时"),
+            (ValueError("SYNTHETIC"), False, "❌", "畸形"),
         ]
         for effect, expected_ok, icon, needle in cases:
             with self.subTest(effect=repr(effect)):
@@ -877,12 +1046,24 @@ class PushContractTest(unittest.TestCase):
                 self.assertIn(needle, text)
                 self.assertIn("pending=1，pending_review=1，halted=True", text)
                 self.assertNotIn(FIXTURE["token"], text)
-                # 确认零副作用探针参数
+                self.assertNotIn("TEMP123", text)
+                self.assertNotIn("SYNTHETIC", text)
                 call = mock_post.call_args
                 self.assertEqual(call.kwargs["json"], {})
                 self.assertEqual(call.kwargs["headers"]["Authorization"], "Bearer " + FIXTURE["token"])
                 self.assertFalse(call.kwargs["allow_redirects"])
                 self.assertEqual(call.kwargs["timeout"], 1.5)
+
+        # 缺 requests 依赖时优雅返回失败结论而不中断
+        real_import = builtins.__import__
+        def no_requests(name, *args, **kwargs):
+            if name == "requests":
+                raise ImportError("missing requests")
+            return real_import(name, *args, **kwargs)
+        with patch("builtins.__import__", side_effect=no_requests):
+            ok, text = run_doctor_push(configured)
+        self.assertFalse(ok)
+        self.assertIn("缺少依赖 requests", text)
 
         # 验证 trust_env=False
         captured_trust_env = []
@@ -895,11 +1076,14 @@ class PushContractTest(unittest.TestCase):
         self.assertTrue(res["ok"])
         self.assertEqual(captured_trust_env, [False])
 
-        # 验证 cmd_doctor 退出码随推送探针结果变化
+        # 完整 CLI doctor 测试：清空 OFFICE_ASR_* 并隔离 HOME，确认 WAL 目录零新增文件、主库字节与 mtime 不变
         import types
         from office_asr import archive, capture, devices, transcribe
+        fake_home = self.root / "fake_home"
+        fake_home.mkdir()
         fake_mod = types.SimpleNamespace(__version__="0.0.0")
-        with patch.object(transcribe, "pick_compute_device", return_value="cpu"), \
+        with patch.dict(os.environ, {"HOME": str(fake_home)}, clear=True), \
+             patch.object(transcribe, "pick_compute_device", return_value="cpu"), \
              patch.object(archive, "resolve_ffmpeg", return_value="/usr/bin/ffmpeg"), \
              patch.object(devices, "list_input_devices", return_value=[]), \
              patch.object(capture, "port_open", return_value=False), \
@@ -917,3 +1101,6 @@ class PushContractTest(unittest.TestCase):
             with patch.object(requests.Session, "post", return_value=Mock(status_code=401, headers={})), \
                  contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(cli.main(["doctor", "--config", str(cfg_ok)]), 1)
+        self.assertEqual(sorted(p.name for p in db_path.parent.iterdir()), before_files)
+        self.assertEqual(db_path.read_bytes(), before_bytes)
+        self.assertEqual(db_path.stat().st_mtime_ns, before_mtime)

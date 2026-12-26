@@ -112,3 +112,47 @@ class ReplayTest(unittest.TestCase):
             self.assertTrue(pusher.queue.halted)
             cli.main(["run", "--config", str(config), "--resume-push"])
             self.assertFalse(pusher.queue.halted)
+
+    def test_two_var_env_replay_archives_sends_and_resumes_only_target_point(self):
+        from office_asr.push import PushQueue
+        ep = SAMPLES["endpoint_a"]
+        other_ep = SAMPLES["endpoint_b"]
+        receiver = IsolatedReceiver(SAMPLES["token"])
+        self.addCleanup(receiver.close)
+        subpath = "/um11/local-audio-archive/push/" + ep
+        url = receiver.url.replace("/push", subpath)
+        PushQueue(self.root, ep).set_halted(True)
+        PushQueue(self.root, other_ep).set_halted(True)
+        env = {
+            "OFFICE_ASR_PUSH_URL": url,
+            "OFFICE_ASR_PUSH_TOKEN": SAMPLES["token"],
+        }
+        sf = SimpleNamespace(read=read_wav, write=write_wav)
+        asr = Mock(side_effect=FixtureTranscriber(self.settings).transcribe)
+        with patch.dict(os.environ, env, clear=True), patch.object(cli, "_setup_logging"), \
+             patch.dict(sys.modules, soundfile=sf), patch.object(capture, "resolve_ffmpeg"), \
+             patch.object(capture, "compress_to_opus", lambda _, __, path, rate: path.touch()), \
+             patch.object(capture.Capture, "_request_asr", asr), \
+             patch.object(capture, "open_input_stream", side_effect=AssertionError("unexpected mic")):
+            # 初始暂停：仅落盘入队，不发送
+            replay("A", self.root)
+            self.assertEqual(len(receiver.requests), 0)
+            self.assertEqual(len(PushQueue(self.root, ep).pending_in_order()), 2)
+            # --resume-push 仅恢复目标点 ep，不影响 other_ep
+            with patch.object(capture.Capture, "run"):
+                cli.main(["run", "--archive-root", str(self.root), "--resume-push"])
+            self.assertFalse(PushQueue(self.root, ep).halted)
+            self.assertTrue(PushQueue(self.root, other_ep).halted)
+            # 重新回放发送已入队的两段
+            replay("A", self.root)
+        rows = [json.loads(line) for path in sorted(self.root.glob("*/transcripts.jsonl"))
+                for line in path.read_bytes().splitlines()]
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(all(r["endpoint_id"] == ep for r in rows))
+        self.assertEqual([r["external_uid"] for r in receiver.records], [r["segment_id"] for r in rows])
+        self.assertTrue(all(r["endpoint_id"] == ep for r in receiver.records))
+        self.assertEqual(
+            receiver.requests,
+            [{"path": subpath, "auth": "Bearer " + SAMPLES["token"]}] * 2,
+        )
+        self.assertEqual(PushQueue(self.root, ep).cursor_seq, 2)

@@ -106,17 +106,19 @@ class Capture:
         self.ffmpeg = resolve_ffmpeg()
         self.pusher = None
         if settings.transcribe and any((settings.push_endpoint_id, settings.push_url, settings.push_token)):
-            from .push import Pusher, resolve_push_endpoint_id
+            from .push import _MISSING_ENDPOINT_MSG, Pusher, resolve_push_config, resolve_push_endpoint_id
             has_url = bool((settings.push_url or "").strip())
             has_token = bool((settings.push_token or "").strip())
             has_ep = bool((settings.push_endpoint_id or "").strip())
             if has_url and has_token:
                 try:
-                    resolve_push_endpoint_id(settings.push_url, settings.push_endpoint_id)
-                except ValueError:
-                    if has_ep or "/local-audio-archive/push" in settings.push_url:
+                    resolve_push_config(settings)
+                except ValueError as e:
+                    # 仅在合法非标准 URL 且未填 push_endpoint_id 时视为配置不全；安全/格式/错点错误直接中止。
+                    if not has_ep and str(e) == _MISSING_ENDPOINT_MSG:
+                        log.warning("推送配置不全，仅归档到本机")
+                    else:
                         raise
-                    log.warning("推送配置不全，仅归档到本机")
                 else:
                     self.pusher = Pusher(settings)
             else:
