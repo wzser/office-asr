@@ -74,9 +74,9 @@ def _setup_logging(settings, status=None):
         level=effective_level,
         format="%(asctime)s %(levelname)s %(message)s",
         datefmt="%H:%M:%S", handlers=handlers, force=True)
-    # 阻断 HTTP 客户端在 DEBUG 级别写出含完整请求路径（可能与凭据重叠）的日志。
-    http_level = max(effective_level, logging.WARNING)
-    for name in ("urllib3", "urllib3.connectionpool", "requests"):
+    # 阻断 HTTP 客户端在 WARNING/DEBUG 级别写出含完整请求路径、重叠凭据或畸形响应头查询串的日志。
+    http_level = max(effective_level, logging.ERROR)
+    for name in ("urllib3", "urllib3.connection", "urllib3.connectionpool", "requests"):
         logging.getLogger(name).setLevel(http_level)
 
 

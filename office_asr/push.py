@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import tempfile
 import threading
 from contextlib import closing, contextmanager
@@ -76,9 +77,25 @@ def _is_valid_host(hostname):
         return True
     except ValueError:
         pass
-    if not _DNS_NAME_RE.match(hostname):
+    if hostname.endswith(".."):
         return False
-    return all(_DNS_LABEL_RE.match(label) for label in hostname.split("."))
+    has_root_dot = hostname.endswith(".")
+    dns_name = hostname[:-1] if has_root_dot else hostname
+    if not dns_name:
+        return False
+    labels = dns_name.split(".")
+    # 所有分段均为纯数字时（如 999.999.999.999），只允许严格 IPv4，严禁回退为 DNS 放行。
+    if all(label.isdigit() for label in labels):
+        if has_root_dot:
+            return False
+        try:
+            ipaddress.IPv4Address(dns_name)
+            return True
+        except ValueError:
+            return False
+    if not _DNS_NAME_RE.match(dns_name):
+        return False
+    return all(_DNS_LABEL_RE.match(label) for label in labels)
 
 
 def _safe_port(parsed):
@@ -551,6 +568,13 @@ def _stat_or_none(path):
         return None
 
 
+def _lstat_or_none(path):
+    try:
+        return os.lstat(path)
+    except FileNotFoundError:
+        return None
+
+
 def _read_header_bytes(path, size):
     try:
         with path.open("rb") as f:
@@ -559,27 +583,56 @@ def _read_header_bytes(path, size):
         return None
 
 
-def _snapshot_signature(main_path, wal_path):
-    main_st = _stat_or_none(main_path)
+def _read_link_sig(path):
+    lst = _lstat_or_none(path)
+    if lst is None:
+        return None
+    if stat.S_ISLNK(lst.st_mode):
+        try:
+            return (True, lst.st_ino, os.readlink(path))
+        except FileNotFoundError:
+            return None
+    return (False, lst.st_ino, None)
+
+
+def _sidecar_signature(path, include_wal_salt=False):
+    st = _stat_or_none(path)
+    if st is None:
+        return None
+    salt = None
+    if include_wal_salt:
+        hdr = _read_header_bytes(path, 24)
+        if hdr is None:
+            return "changed"
+        salt = hdr[16:24] if len(hdr) >= 24 else hdr
+    return (st.st_ino, st.st_size, st.st_mtime_ns, salt)
+
+
+def _snapshot_signature(source_path):
+    link_sig = _read_link_sig(source_path)
+    if link_sig is None:
+        return None
+    try:
+        real_path = source_path.resolve(strict=True)
+    except FileNotFoundError:
+        return None
+    main_st = _stat_or_none(real_path)
     if main_st is None:
         return None
-    main_hdr = _read_header_bytes(main_path, 28)
+    main_hdr = _read_header_bytes(real_path, 28)
     if main_hdr is None:
         return None
     if len(main_hdr) < 28 or main_hdr[:16] != b"SQLite format 3\x00":
         raise sqlite3.DatabaseError("队列文件头无效")
-    change_counter = main_hdr[24:28]
-    is_wal = main_hdr[18] == 2 or main_hdr[19] == 2
-    wal_st = _stat_or_none(wal_path)
-    wal_sig = None
-    if wal_st is not None:
-        wal_hdr = _read_header_bytes(wal_path, 24)
-        if wal_hdr is None:
-            return "changed"
-        wal_salt = wal_hdr[16:24] if len(wal_hdr) >= 24 else wal_hdr
-        wal_sig = (wal_st.st_ino, wal_st.st_size, wal_st.st_mtime_ns, wal_salt)
-    main_sig = (main_st.st_ino, main_st.st_size, main_st.st_mtime_ns, change_counter, is_wal)
-    return (main_sig, wal_sig)
+    mode_and_counter = (main_hdr[18:20], main_hdr[24:28])
+    wal_path = real_path.with_name(real_path.name + "-wal")
+    journal_path = real_path.with_name(real_path.name + "-journal")
+    wal_sig = _sidecar_signature(wal_path, include_wal_salt=True)
+    if wal_sig == "changed":
+        return "changed"
+    journal_sig = _sidecar_signature(journal_path, include_wal_salt=False)
+    main_sig = (main_st.st_ino, main_st.st_size, main_st.st_mtime_ns, mode_and_counter)
+    return (link_sig, real_path, main_sig, wal_sig, journal_sig)
 
 
 def _query_queue_counts(db_path, endpoint_id):
@@ -601,34 +654,29 @@ def _query_queue_counts(db_path, endpoint_id):
 
 
 def read_queue_status(archive_root, endpoint_id):
-    """只读查看队列状态，不创建目录或辅助文件，不修改主库，不触发恢复或写入。"""
+    """只读查看队列状态：统一快照至隔离临时目录再查询，绝不直开源库或创建辅助文件。"""
     path = Path(archive_root) / "push_state" / "queue.sqlite3"
-    wal_path = path.with_name(path.name + "-wal")
     if _stat_or_none(path) is None:
         return {"exists": False, "pending": 0, "pending_review": 0, "halted": False}
 
     for _ in range(_WAL_SNAPSHOT_ATTEMPTS):
-        before = _snapshot_signature(path, wal_path)
+        before = _snapshot_signature(path)
         if before is None or before == "changed":
             continue
-        is_wal = before[0][4]
-        if not is_wal:
-            result = _query_queue_counts(path, endpoint_id)
-            after = _snapshot_signature(path, wal_path)
-            if after != before:
-                continue
-            return result
-        # WAL 库即使 mode=ro 也可能在原目录创建或写入 -wal/-shm；复制到临时目录做隔离只读快照，
-        # 并在复制前后双校验主库与 WAL 签名，确保不会返回过期数据。
-        with tempfile.TemporaryDirectory(prefix="office-asr-wal-ro-") as tmp:
+        _, real_path, _, wal_sig, journal_sig = before
+        wal_path = real_path.with_name(real_path.name + "-wal")
+        journal_path = real_path.with_name(real_path.name + "-journal")
+        with tempfile.TemporaryDirectory(prefix="office-asr-q-ro-") as tmp:
             snap = Path(tmp) / "queue.sqlite3"
             try:
-                shutil.copyfile(path, snap)
-                if before[1] is not None:
+                shutil.copyfile(real_path, snap)
+                if wal_sig is not None:
                     shutil.copyfile(wal_path, snap.with_name("queue.sqlite3-wal"))
+                if journal_sig is not None:
+                    shutil.copyfile(journal_path, snap.with_name("queue.sqlite3-journal"))
             except FileNotFoundError:
                 continue
-            after = _snapshot_signature(path, wal_path)
+            after = _snapshot_signature(path)
             if after != before:
                 continue
             return _query_queue_counts(snap, endpoint_id)

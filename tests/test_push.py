@@ -747,7 +747,7 @@ class PushContractTest(unittest.TestCase):
         self.assertNotIn(token, repr(overlap_cfg))
         self.assertEqual(repr(overlap_cfg), "PushConfig()")
 
-        # DEBUG 日志级别下 urllib3/requests 不得向控制台或日志文件泄露含重叠凭据的 POST 路径
+        # DEBUG/INFO 日志级别下 urllib3/urllib3.connection/requests 不得向控制台或日志文件泄露重叠凭据或坏头查询串
         log_file = self.root / "debug.log"
         overlap_url = receiver.url.replace("/push", "/um11/local-audio-archive/push/" + token)
         overlap_settings = Settings(
@@ -763,7 +763,14 @@ class PushContractTest(unittest.TestCase):
         receiver.status_code = 200
         stdout_buf = io.StringIO()
         import logging as _logging
+        root_logger = _logging.getLogger()
+        saved_level = root_logger.level
+        saved_handlers = list(root_logger.handlers)
+        http_names = ("urllib3", "urllib3.connection", "urllib3.connectionpool", "requests")
+        saved_http_levels = {name: _logging.getLogger(name).level for name in http_names}
         try:
+            # 先分离原 handler，避免 basicConfig(force=True) 关闭原 handler
+            root_logger.handlers[:] = []
             with contextlib.redirect_stdout(stdout_buf):
                 cli._setup_logging(overlap_settings)
                 dbg_pusher = Pusher(overlap_settings)
@@ -773,10 +780,97 @@ class PushContractTest(unittest.TestCase):
                     dbg_pusher.start()
                     dbg_pusher.stop()
                 self.assertTrue(dbg_pusher.pump_once())
+            for name in http_names:
+                self.assertEqual(_logging.getLogger(name).level, _logging.ERROR)
         finally:
-            _logging.basicConfig(force=True)
+            for h in list(root_logger.handlers):
+                root_logger.removeHandler(h)
+                try:
+                    h.close()
+                except Exception:
+                    pass
+            root_logger.handlers[:] = saved_handlers
+            root_logger.setLevel(saved_level)
+            for name, lvl in saved_http_levels.items():
+                _logging.getLogger(name).setLevel(lvl)
+        self.assertEqual(root_logger.level, saved_level)
+        self.assertEqual(root_logger.handlers, saved_handlers)
+        for name, lvl in saved_http_levels.items():
+            self.assertEqual(_logging.getLogger(name).level, lvl)
         self.assertNotIn(token, stdout_buf.getvalue())
         self.assertNotIn(token, log_file.read_text(encoding="utf-8"))
+
+        # 真实回环畸形响应头（坏行置于 Location 前/后）在 INFO 与 DEBUG 下控制台和文件均零泄露
+        def make_bad_hdr_server(bad_before_location):
+            class BadHdrHandler(BaseHTTPRequestHandler):
+                def log_message(self, format, *args):
+                    return
+
+                def do_POST(self):
+                    length = int(self.headers.get("Content-Length", "0"))
+                    self.rfile.read(length)
+                    if bad_before_location:
+                        raw = (
+                            b"HTTP/1.1 302 Found\r\n"
+                            b"MalformedHeaderNoColon\r\n"
+                            b"Location: /login?ticket=SYNTHETIC-QUERY\r\n"
+                            b"Content-Length: 0\r\n\r\n"
+                        )
+                    else:
+                        raw = (
+                            b"HTTP/1.1 302 Found\r\n"
+                            b"Location: /login?ticket=SYNTHETIC-QUERY\r\n"
+                            b"MalformedHeaderNoColon\r\n"
+                            b"Content-Length: 0\r\n\r\n"
+                        )
+                    self.connection.sendall(raw)
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), BadHdrHandler)
+            th = threading.Thread(target=srv.serve_forever, args=(0.02,), daemon=True)
+            th.start()
+            self.addCleanup(lambda: (srv.shutdown(), srv.server_close(), th.join(timeout=2)))
+            return "http://127.0.0.1:%s/um11/local-audio-archive/push/%s" % (srv.server_address[1], token)
+
+        for bad_before in (True, False):
+            bad_url = make_bad_hdr_server(bad_before)
+            for lvl_name in ("INFO", "DEBUG"):
+                out_hdr = io.StringIO()
+                lf = self.root / ("badhdr_%s_%s.log" % (bad_before, lvl_name))
+                s_hdr = Settings(
+                    archive_root=str(self.root / ("badq_%s_%s" % (bad_before, lvl_name))),
+                    push_url=bad_url,
+                    push_token=token,
+                    push_endpoint_id="",
+                    log_level=lvl_name,
+                    log_file=str(lf),
+                    push_timeout_sec=1.0,
+                    push_retry_sec=0.05,
+                )
+                try:
+                    root_logger.handlers[:] = []
+                    with contextlib.redirect_stdout(out_hdr):
+                        cli._setup_logging(s_hdr)
+                        p_hdr = Pusher(s_hdr)
+                        p_hdr.enqueue_record(self.stamped("valid_dialogue", endpoint_id=token))
+                        self.assertFalse(p_hdr.pump_once())
+                        res_hdr = probe_push(s_hdr)
+                        self.assertFalse(res_hdr["ok"])
+                finally:
+                    for h in list(root_logger.handlers):
+                        root_logger.removeHandler(h)
+                        try:
+                            h.close()
+                        except Exception:
+                            pass
+                    root_logger.handlers[:] = saved_handlers
+                    root_logger.setLevel(saved_level)
+                    for name, lvl in saved_http_levels.items():
+                        _logging.getLogger(name).setLevel(lvl)
+                for blob in (out_hdr.getvalue(), lf.read_text(encoding="utf-8"), res_hdr["summary"]):
+                    self.assertNotIn(token, blob)
+                    self.assertNotIn("SYNTHETIC-QUERY", blob)
+                    self.assertNotIn("Failed to parse headers", blob)
+                    self.assertNotIn("unparsed data", blob)
         # probe 与实际发送均使用规范化后的 url 与 token（无 %20、无 401 paused）
         receiver.status_code = 400
         res = probe_push(padded)
@@ -905,6 +999,9 @@ class PushContractTest(unittest.TestCase):
         self.assertEqual(redact_location("https://host%3Fticket%3DTEMP123/login", secret=token), "<invalid-host>")
         self.assertEqual(redact_location("https://example.invalid\\secret/login", secret=token), "<invalid-host>")
         self.assertEqual(redact_location("https://example.invalid:/login", secret=token), "<invalid-host>")
+        self.assertEqual(redact_location("https://999.999.999.999/login", secret=token), "<invalid-host>")
+        self.assertEqual(redact_location("https://sso.example.invalid./login", secret=token), "https://sso.example.invalid./login")
+        self.assertEqual(redact_location("https://sso.example.invalid../login", secret=token), "<invalid-host>")
         self.assertEqual(redact_location("", secret=token), "(无 Location)")
 
         # 回环响应返回含畸形 host 的 302 Location：doctor 与 pump_once 均输出 <invalid-host> 且零泄露
@@ -1218,7 +1315,7 @@ class PushContractTest(unittest.TestCase):
         closed_once = {"done": False}
         def close_between_copies(src, dst):
             res = real_copyfile(src, dst)
-            if Path(src) == db_path and not closed_once["done"]:
+            if Path(src).resolve() == db_path.resolve() and not closed_once["done"]:
                 closed_once["done"] = True
                 writer.close()
             return res
@@ -1236,7 +1333,7 @@ class PushContractTest(unittest.TestCase):
         seq_counter = {"n": 10}
         def mutate_every_copy(src, dst):
             res = real_copyfile(src, dst)
-            if Path(src) == db_path:
+            if Path(src).resolve() == db_path.resolve():
                 seq_counter["n"] += 1
                 writer2.execute("UPDATE points SET halted=? WHERE endpoint_id=?", (seq_counter["n"] % 2, ep))
                 writer2.commit()
@@ -1284,3 +1381,65 @@ class PushContractTest(unittest.TestCase):
                 self.assertNotIn("尚未创建", out.getvalue())
             finally:
                 os.chmod(locked_dir, 0o700)
+
+        # 场景 4：同目录符号链接 queue.sqlite3 -> data.sqlite3 + 活动 data.sqlite3-wal → 返回最新 2/1/True
+        sym_root = self.root / "sym_wal"
+        sym_dir = sym_root / "push_state"
+        sym_dir.mkdir(parents=True)
+        real_db = sym_dir / "data.sqlite3"
+        sym_db = sym_dir / "queue.sqlite3"
+        sym_db.symlink_to("data.sqlite3")
+        with closing(sqlite3.connect(real_db)) as db:
+            db.executescript("""
+                CREATE TABLE points (
+                    endpoint_id TEXT PRIMARY KEY, replay_namespace TEXT NOT NULL, targets TEXT DEFAULT '[]',
+                    send_after_ms INTEGER, halted INTEGER DEFAULT 0);
+                CREATE TABLE items (
+                    endpoint_id TEXT NOT NULL, seq INTEGER NOT NULL, external_uid TEXT NOT NULL, payload TEXT,
+                    fingerprint TEXT NOT NULL, status TEXT NOT NULL, reason TEXT DEFAULT '',
+                    PRIMARY KEY(endpoint_id, seq), UNIQUE(endpoint_id, external_uid));
+            """)
+            db.execute("INSERT INTO points(endpoint_id,replay_namespace,halted) VALUES (?,'ns',0)", (ep,))
+            db.execute("INSERT INTO items VALUES (?,1,'u1','{}','fp1','pending_review','归属待核')", (ep,))
+            db.execute("INSERT INTO items VALUES (?,2,'u2','{}','fp2','pending','')", (ep,))
+            db.commit()
+        sym_writer = sqlite3.connect(real_db)
+        try:
+            sym_writer.execute("PRAGMA journal_mode=WAL")
+            sym_writer.execute("PRAGMA wal_autocheckpoint=0")
+            sym_writer.execute("INSERT INTO items VALUES (?,3,'u3','{}','fp3','pending','')", (ep,))
+            sym_writer.execute("UPDATE points SET halted=1 WHERE endpoint_id=?", (ep,))
+            sym_writer.commit()
+            self.assertTrue((sym_dir / "data.sqlite3-wal").exists())
+            self.assertEqual(read_queue_status(sym_root, ep),
+                             {"exists": True, "pending": 2, "pending_review": 1, "halted": True})
+        finally:
+            sym_writer.close()
+
+        # 场景 5：初始 DELETE 模式，复制前并发切换为 WAL 并关闭 → 源目录零 -wal/-shm 残留且读到最新状态
+        switch_root = self.root / "del_to_wal"
+        switch_dir = switch_root / "push_state"
+        q_sw = PushQueue(switch_root, ep)
+        q_sw.enqueue(build_payload(r1))
+        q_sw.mark_pending_review(r1["segment_id"], "归属待核")
+        q_sw.enqueue(build_payload(r2))
+        sw_db = switch_dir / "queue.sqlite3"
+        switched = {"done": False}
+        def switch_mode_on_first_copy(src, dst):
+            if Path(src).resolve() == sw_db.resolve() and not switched["done"]:
+                switched["done"] = True
+                w = sqlite3.connect(sw_db)
+                try:
+                    w.execute("PRAGMA journal_mode=WAL")
+                    w.execute("INSERT INTO items VALUES (?,3,'u3','{}','fp3','pending','')", (ep,))
+                    w.execute("UPDATE points SET halted=1 WHERE endpoint_id=?", (ep,))
+                    w.commit()
+                finally:
+                    w.close()
+            return real_copyfile(src, dst)
+
+        with patch("office_asr.push.shutil.copyfile", side_effect=switch_mode_on_first_copy):
+            sw_state = read_queue_status(switch_root, ep)
+        self.assertTrue(switched["done"])
+        self.assertEqual(sw_state, {"exists": True, "pending": 2, "pending_review": 1, "halted": True})
+        self.assertEqual(sorted(p.name for p in switch_dir.iterdir()), ["queue.sqlite3"])
