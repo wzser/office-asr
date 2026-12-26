@@ -19,7 +19,7 @@ SETTING_FLAGS = [
     ("room_id", str, "房间标识，写进归档文件名和台账"),
     ("endpoint", str, "转写服务端地址"),
     ("push_url", str, "落盘后文字稿推送地址（留空关闭）"),
-    ("push_endpoint_id", str, "推送接入点标识"),
+    ("push_endpoint_id", str, "推送接入点标识（标准 URL 可自动解析，显式填写须一致）"),
     ("push_timezone", str, "录制开始时间换算时区"),
     ("push_timeout_sec", float, "单次推送超时（秒）"),
     ("push_retry_sec", float, "推送失败重试间隔（秒）"),
@@ -92,7 +92,7 @@ def cmd_run(args):
                       auto_server=not args.no_auto_server, status=status)
     if args.resume_push:
         if capture.pusher is None:
-            raise SystemExit("恢复推送需要启用转写并配齐推送地址、接入点及凭证")
+            raise SystemExit("恢复推送需要启用转写并配齐推送地址及凭证（接入点可由 URL 解析或显式配置）")
         capture.pusher.queue.set_halted(False)
     capture.run()
 
@@ -162,6 +162,57 @@ def cmd_config(args):
         print("%-20s %-30s %s" % (f.name, value, sources[f.name]))
 
 
+def _doctor_push(settings):
+    import sqlite3
+    from .push import probe_push, read_queue_status, redact_push_url, resolve_push_endpoint_id
+
+    print("\n文字稿推送：")
+    has_url = bool((settings.push_url or "").strip())
+    has_token = bool((settings.push_token or "").strip())
+    has_ep = bool((settings.push_endpoint_id or "").strip())
+    if not (has_url or has_token or has_ep):
+        print("  未启用")
+        return True
+    if not (has_url and has_token):
+        if has_url and has_ep:
+            try:
+                resolve_push_endpoint_id(settings.push_url, settings.push_endpoint_id)
+            except ValueError as e:
+                print("  ❌ 推送配置无效：%s" % e)
+                return False
+        print("  ❌ 配置不全（需提供 push_url 和 push_token；接入点可由标准 URL 自动解析或显式配置）")
+        return False
+    try:
+        endpoint_id = resolve_push_endpoint_id(settings.push_url, settings.push_endpoint_id)
+    except ValueError as e:
+        print("  ❌ 推送配置无效：%s" % e)
+        return False
+
+    print("  目标：%s" % redact_push_url(settings.push_url, secret=settings.push_token))
+    print("  接入点：%s" % endpoint_id)
+
+    ok = True
+    try:
+        state = read_queue_status(settings.path("archive_root"), endpoint_id)
+    except sqlite3.Error as e:
+        print("  ❌ 队列读取失败：%s（%s）" % (type(e).__name__, e))
+        ok = False
+    else:
+        if not state["exists"]:
+            print("  队列：尚未创建（pending=0，pending_review=0，halted=False）")
+        else:
+            print("  队列：pending=%d，pending_review=%d，halted=%s" % (
+                state["pending"], state["pending_review"], state["halted"]))
+            if state["halted"]:
+                print("  ⚠️ 队列处于 halted 状态，确认连通后可执行 `office-asr run --resume-push` 恢复")
+
+    probe = probe_push(settings)
+    print("  探针：%s %s" % ("✅" if probe["ok"] else "❌", probe["summary"]))
+    if not probe["ok"]:
+        ok = False
+    return ok
+
+
 def cmd_doctor(args):
     import importlib
     settings, _ = _settings(args)
@@ -214,6 +265,9 @@ def cmd_doctor(args):
         print("  声纹库：%s（%s）" % (p, "存在" if p.exists() else "尚未创建"))
     else:
         print("  声纹库：已关闭")
+
+    if not _doctor_push(settings):
+        ok = False
 
     print("\n结论：%s" % ("环境可用" if ok else "有缺失项，见上面 ❌"))
     return 0 if ok else 1

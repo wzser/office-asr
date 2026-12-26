@@ -5,11 +5,13 @@ import hashlib
 import json
 import logging
 import math
+import re
 import sqlite3
 import threading
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 from uuid import UUID, uuid4, uuid5
 from zoneinfo import ZoneInfo
 
@@ -18,6 +20,132 @@ from .archive import append_ledger
 log = logging.getLogger(__name__)
 DEFAULT_TIMEZONE = "Asia/Shanghai"
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_PUSH_PATH_MARKER = "/local-audio-archive/push/"
+_ENDPOINT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_REDIRECT_CODES = (301, 302, 303, 307, 308)
+
+
+def _format_netloc(parsed):
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = "[%s]" % host
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    return "%s:%s" % (host, port) if port is not None else host
+
+
+def _scrub_text(text, secret="", limit=256):
+    cleaned = text.replace("\r", "").replace("\n", "")
+    if secret and secret in cleaned:
+        cleaned = cleaned.replace(secret, "***")
+    if len(cleaned) > limit:
+        cleaned = cleaned[:limit] + "..."
+    return cleaned
+
+
+def _validate_push_url(url):
+    if not url:
+        raise ValueError("缺少推送 URL")
+    if "\\" in url or any(ord(c) <= 32 or ord(c) == 127 for c in url):
+        raise ValueError("推送 URL 含非法字符")
+    if "?" in url or "#" in url:
+        raise ValueError("推送 URL 不允许包含查询参数或锚点")
+    if "%" in url:
+        raise ValueError("推送 URL 不允许包含百分号编码")
+    parsed = urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("推送 URL 必须是有效的 http/https 地址")
+    if parsed.query or parsed.fragment:
+        raise ValueError("推送 URL 不允许包含查询参数或锚点")
+    path = parsed.path or ""
+    if any(seg in (".", "..") for seg in path.split("/")):
+        raise ValueError("推送 URL 不允许包含路径穿越")
+    return parsed
+
+
+def _validate_endpoint_id(endpoint_id, label="endpoint_id"):
+    if not endpoint_id or ".." in endpoint_id or not _ENDPOINT_ID_RE.match(endpoint_id):
+        raise ValueError("%s 含非法字符" % label)
+    return endpoint_id
+
+
+def resolve_push_endpoint_id(push_url, push_endpoint_id=""):
+    """解析并校验推送接入点。
+
+    push_endpoint_id 留空时从 .../local-audio-archive/push/<id> 解析；
+    两者同时给出且与标准 URL 末尾不一致时直接报错，防止串点写入。
+    """
+    url = (push_url or "").strip()
+    explicit = (push_endpoint_id or "").strip()
+    if not url:
+        if explicit:
+            return _validate_endpoint_id(explicit, "push_endpoint_id")
+        raise ValueError("缺少推送 URL 和接入点")
+    parsed = _validate_push_url(url)
+    path = parsed.path or ""
+    inferred = None
+    if _PUSH_PATH_MARKER in path:
+        if "//" in path:
+            raise ValueError("推送 URL 不允许包含空路径段")
+        parts = path.split(_PUSH_PATH_MARKER)
+        if len(parts) != 2 or not parts[1] or "/" in parts[1]:
+            raise ValueError("无法从推送 URL 解析 endpoint_id，路径须以 /local-audio-archive/push/<id> 结尾")
+        inferred = _validate_endpoint_id(parts[1], "URL 中的 endpoint_id")
+    if explicit:
+        _validate_endpoint_id(explicit, "push_endpoint_id")
+        if inferred is not None and inferred != explicit:
+            raise ValueError(
+                "push_endpoint_id（%s）与推送 URL 末尾（%s）不一致，已中止以防串点写入"
+                % (explicit, inferred)
+            )
+        return explicit
+    if inferred is None:
+        raise ValueError("push_endpoint_id 留空时，推送 URL 路径须以 /local-audio-archive/push/<id> 结尾")
+    return inferred
+
+
+def redact_push_url(url, secret=""):
+    """返回脱敏后的目标摘要：scheme://host[:port]/path-prefix，不带查询串、凭证或段号。"""
+    raw = (url or "").strip()
+    if not raw:
+        return "(未配置)"
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return "(无效 URL)"
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return "(无效 URL)"
+    path = parsed.path or ""
+    if _PUSH_PATH_MARKER in path:
+        prefix = path.split(_PUSH_PATH_MARKER, 1)[0] + "/local-audio-archive/push"
+    else:
+        prefix = path or "/"
+    return "%s://%s%s" % (parsed.scheme, _format_netloc(parsed), _scrub_text(prefix, secret=secret))
+
+
+def redact_location(location, secret=""):
+    """脱敏重定向 Location，仅保留 host[:port]+path，丢弃查询串、锚点与 userinfo。"""
+    if not isinstance(location, str) or not location.strip():
+        return "(无 Location)"
+    try:
+        parsed = urlsplit(location.strip())
+    except ValueError:
+        return "(无法解析的 Location)"
+    path = parsed.path or ""
+    target = ("%s%s" % (_format_netloc(parsed), path)) if parsed.hostname else (path or "/")
+    return _scrub_text(target, secret=secret)
+
+
+def _describe_receipt_shape(body, secret=""):
+    if isinstance(body, dict):
+        raw_keys = sorted(str(k) for k in body.keys())
+        safe_keys = [_scrub_text(k, secret=secret, limit=64) for k in raw_keys[:32]]
+        if len(raw_keys) > 32:
+            safe_keys.append("...")
+        return "keys=%s" % safe_keys
+    return "type=%s" % type(body).__name__
 
 
 def to_epoch_ms(dt, tz_name=DEFAULT_TIMEZONE):
@@ -28,14 +156,22 @@ def to_epoch_ms(dt, tz_name=DEFAULT_TIMEZONE):
 
 
 def push_configured(settings):
-    return all(x.strip() for x in (settings.push_url, settings.push_token, settings.push_endpoint_id))
+    if not (settings.push_url or "").strip() or not (settings.push_token or "").strip():
+        return False
+    try:
+        resolve_push_endpoint_id(settings.push_url, settings.push_endpoint_id)
+        return True
+    except ValueError:
+        return False
 
 
 def stamp_record(record, start_dt, end_dt, settings, endpoint_id=None):
     """原段编号在追加前生成一次。发送顺序另由每点的入队序号决定。"""
     zone = ZoneInfo(settings.push_timezone)
     record.setdefault("segment_id", uuid4().hex)
-    record["endpoint_id"] = endpoint_id if endpoint_id is not None else settings.push_endpoint_id
+    if endpoint_id is None:
+        endpoint_id = resolve_push_endpoint_id(settings.push_url, settings.push_endpoint_id)
+    record["endpoint_id"] = endpoint_id
     record["timezone"] = zone.key
     for name, dt in (("start", start_dt), ("end", end_dt)):
         local = dt.replace(tzinfo=zone) if dt.tzinfo is None else dt.astimezone(zone)
@@ -248,6 +384,13 @@ class PushQueue:
                 "SELECT * FROM items WHERE endpoint_id=? AND status='pending' ORDER BY seq",
                 (self.endpoint_id,))]
 
+    def pending_count(self):
+        with self._db() as db:
+            return db.execute(
+                "SELECT COUNT(*) FROM items WHERE endpoint_id=? AND status='pending'",
+                (self.endpoint_id,),
+            ).fetchone()[0]
+
     def next_sendable(self):
         with self._db() as db:
             return self._item(db.execute("""
@@ -271,6 +414,78 @@ class PushQueue:
             """, (reason, self.endpoint_id, external_uid)).rowcount)
 
 
+def read_queue_status(archive_root, endpoint_id):
+    """只读查看队列状态，不创建目录或数据库，不触发恢复或写入。"""
+    path = Path(archive_root) / "push_state" / "queue.sqlite3"
+    if not path.exists():
+        return {"exists": False, "pending": 0, "pending_review": 0, "halted": False}
+    uri = path.resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        row = db.execute("SELECT halted FROM points WHERE endpoint_id=?", (endpoint_id,)).fetchone()
+        halted = bool(row[0]) if row is not None else False
+        rows = db.execute(
+            "SELECT status, COUNT(*) FROM items WHERE endpoint_id=? GROUP BY status",
+            (endpoint_id,),
+        ).fetchall()
+    counts = {status: count for status, count in rows}
+    return {
+        "exists": True,
+        "pending": counts.get("pending", 0),
+        "pending_review": counts.get("pending_review", 0),
+        "halted": halted,
+    }
+
+
+def probe_push(settings):
+    """零副作用探测推送地址与鉴权：POST {} + Bearer token，不跟随重定向，不读环境代理。"""
+    url = (settings.push_url or "").strip()
+    token = (settings.push_token or "").strip()
+    timeout = settings.push_timeout_sec
+    if not math.isfinite(timeout) or timeout <= 0:
+        return {"ok": False, "status": None, "summary": "push_timeout_sec 必须是正数"}
+    import requests
+    try:
+        with requests.Session() as session:
+            session.trust_env = False
+            resp = session.post(
+                url, json={},
+                headers={"Authorization": "Bearer " + token},
+                timeout=timeout, allow_redirects=False,
+            )
+    except requests.exceptions.SSLError:
+        return {"ok": False, "status": None, "summary": "不可达（TLS/证书异常：SSLError）"}
+    except requests.exceptions.Timeout as e:
+        return {"ok": False, "status": None, "summary": "不可达（超时：%s）" % type(e).__name__}
+    except requests.exceptions.ConnectionError as e:
+        return {"ok": False, "status": None, "summary": "不可达（连接失败：%s）" % type(e).__name__}
+    except requests.RequestException as e:
+        return {"ok": False, "status": None, "summary": "不可达（%s）" % type(e).__name__}
+
+    code = resp.status_code
+    if code == 400:
+        return {
+            "ok": True,
+            "status": code,
+            "summary": "连通且鉴权通过（HTTP 400：服务端先验 Bearer 再验 body，零写入）",
+        }
+    if code in (401, 403):
+        return {"ok": False, "status": code, "summary": "密钥无效或接入点停用（HTTP %d）" % code}
+    if 300 <= code < 400:
+        location = redact_location(resp.headers.get("Location", ""), secret=token)
+        return {
+            "ok": False,
+            "status": code,
+            "summary": (
+                "反向代理重定向拦截（HTTP %d -> %s）；"
+                "请为 POST .../local-audio-archive/push/* 放行并透传 Authorization"
+                % (code, location)
+            ),
+        }
+    if code in (404, 405):
+        return {"ok": False, "status": code, "summary": "路径或方法未放行（HTTP %d）" % code}
+    return {"ok": False, "status": code, "summary": "探针返回非预期状态（HTTP %d）" % code}
+
+
 class Pusher:
     def __init__(self, settings):
         self.s = settings
@@ -279,7 +494,8 @@ class Pusher:
             if not math.isfinite(value) or value <= 0:
                 raise ValueError("%s 必须是正数" % name)
         ZoneInfo(settings.push_timezone)
-        self.queue = PushQueue(settings.path("archive_root"), settings.push_endpoint_id)
+        endpoint_id = resolve_push_endpoint_id(settings.push_url, settings.push_endpoint_id)
+        self.queue = PushQueue(settings.path("archive_root"), endpoint_id)
         self.stop_event = threading.Event()
         self.wake = threading.Event()
         self.thread = None
@@ -301,7 +517,7 @@ class Pusher:
     def archive_record(self, ledger, record, start_dt, end_dt):
         if not record["full_text"].strip():
             return False
-        stamp_record(record, start_dt, end_dt, self.s)
+        stamp_record(record, start_dt, end_dt, self.s, endpoint_id=self.queue.endpoint_id)
         if not self.queue.archive(ledger, record):
             return False
         self.wake.set()
@@ -319,12 +535,19 @@ class Pusher:
         return added
 
     def pump_once(self):
-        if not push_configured(self.s) or self.s.push_endpoint_id != self.queue.endpoint_id:
+        if not (self.s.push_url or "").strip() or not (self.s.push_token or "").strip():
+            return False
+        try:
+            resolved = resolve_push_endpoint_id(self.s.push_url, self.s.push_endpoint_id)
+        except ValueError:
+            return False
+        if resolved != self.queue.endpoint_id:
             return False
         item = self.queue.next_sendable()
         if item is None:
             return None
         payload = item["payload"]
+        uid = item["external_uid"]
         import requests
         try:
             with requests.Session() as session:
@@ -341,6 +564,20 @@ class Pusher:
             self.queue.set_halted(True)
             log.error("推送鉴权失败或接入点已停用，已暂停该点发送")
             return False
+        if resp.status_code == 409:
+            log.error(
+                "推送发生 HTTP 409 同号异稿冲突（分段 %s），保留队首不推进游标，需人工排查",
+                uid[:8],
+            )
+            return False
+        if resp.status_code in _REDIRECT_CODES:
+            location = redact_location(resp.headers.get("Location", ""), secret=self.s.push_token)
+            log.warning(
+                "推送收到 HTTP %s 重定向至 %s，疑似反向代理登录门拦截；"
+                "请为 POST .../local-audio-archive/push/* 放行并透传 Authorization",
+                resp.status_code, location,
+            )
+            return False
         if resp.status_code != 200:
             log.warning("推送回执 HTTP %s，保留原编号重试", resp.status_code)
             return False
@@ -349,14 +586,20 @@ class Pusher:
         except ValueError:
             log.warning("推送回执无法解析，保留原编号重试")
             return False
-        uid = item["external_uid"]
         matched = receipt_matches(body, self.queue.endpoint_id, uid)
         if matched == "pending_review":
             return self.queue.mark_pending_review(uid, "归属待核")
         if matched is not True:
-            log.warning("推送未获相符确认，不推进游标")
+            log.warning(
+                "推送未获相符确认，不推进游标（%s）",
+                _describe_receipt_shape(body, secret=self.s.push_token),
+            )
             return False
-        return self.queue.ack(uid)
+        inserted = body["inserted"]
+        acked = self.queue.ack(uid)
+        if acked:
+            log.info("📤 已推送分段 %s（inserted=%d，cursor=%d）", uid[:8], inserted, self.queue.cursor_seq)
+        return acked
 
     def _loop(self):
         while True:
@@ -379,6 +622,13 @@ class Pusher:
 
     def start(self):
         if self.thread is None:
+            log.info(
+                "📤 已启动文字稿推送：目标=%s，endpoint_id=%s，pending=%d，halted=%s",
+                redact_push_url(self.s.push_url, secret=self.s.push_token),
+                self.queue.endpoint_id,
+                self.queue.pending_count(),
+                self.queue.halted,
+            )
             self.thread = threading.Thread(target=self._loop, name="office-asr-push", daemon=True)
             self.thread.start()
 

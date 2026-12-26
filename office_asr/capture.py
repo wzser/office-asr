@@ -106,10 +106,22 @@ class Capture:
         self.ffmpeg = resolve_ffmpeg()
         self.pusher = None
         if settings.transcribe and any((settings.push_endpoint_id, settings.push_url, settings.push_token)):
-            from .push import Pusher, push_configured
-            if push_configured(settings):
-                self.pusher = Pusher(settings)
+            from .push import Pusher, resolve_push_endpoint_id
+            has_url = bool((settings.push_url or "").strip())
+            has_token = bool((settings.push_token or "").strip())
+            has_ep = bool((settings.push_endpoint_id or "").strip())
+            if has_url and has_token:
+                try:
+                    resolve_push_endpoint_id(settings.push_url, settings.push_endpoint_id)
+                except ValueError:
+                    if has_ep or "/local-audio-archive/push" in settings.push_url:
+                        raise
+                    log.warning("推送配置不全，仅归档到本机")
+                else:
+                    self.pusher = Pusher(settings)
             else:
+                if has_url and has_ep:
+                    resolve_push_endpoint_id(settings.push_url, settings.push_endpoint_id)
                 log.warning("推送配置不全，仅归档到本机")
 
         chunk_sec = settings.chunk_samples / settings.sample_rate

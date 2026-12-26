@@ -1,4 +1,6 @@
 """D0 落盘后轻量推送：合成稿隔离夹具，不访问真实接收端、NAS 或凭据。"""
+import contextlib
+import io
 import json
 import tempfile
 import threading
@@ -14,7 +16,13 @@ from office_asr.push import (
     PushQueue,
     Pusher,
     build_payload,
+    probe_push,
+    push_configured,
+    read_queue_status,
     receipt_matches,
+    redact_location,
+    redact_push_url,
+    resolve_push_endpoint_id,
     stamp_record,
     to_epoch_ms,
 )
@@ -567,3 +575,345 @@ class PushContractTest(unittest.TestCase):
         queue = PushQueue(self.root, FIXTURE["endpoint_a"])
         self.assertEqual(len(queue.pending_in_order()), 1)
         self.assertEqual(queue.pending_in_order()[0]["payload"]["full_text"], "好")
+
+    def test_infer_endpoint_id_from_url_and_two_var_push_flow(self):
+        ep = FIXTURE["endpoint_a"]
+        self.assertEqual(
+            resolve_push_endpoint_id("https://nas.example.com/local-audio-archive/push/" + ep, ""),
+            ep,
+        )
+        self.assertEqual(
+            resolve_push_endpoint_id("https://nas.example.com:8443/um11/local-audio-archive/push/" + ep, ""),
+            ep,
+        )
+        self.assertEqual(
+            resolve_push_endpoint_id("https://nas.example.com/a/b/local-audio-archive/push/room_1.ok", "  "),
+            "room_1.ok",
+        )
+        self.assertEqual(
+            resolve_push_endpoint_id("http://127.0.0.1:9/push", ep),
+            ep,
+        )
+        self.assertEqual(
+            resolve_push_endpoint_id("https://nas.example.com/um11/local-audio-archive/push/" + ep, ep),
+            ep,
+        )
+        # 仅传 URL + Token（不传 push_endpoint_id）也能完成归档推送与去重
+        from office_asr import capture
+        receiver = self.start_receiver()
+        subpath_url = receiver.url.replace("/push", "/um11/local-audio-archive/push/" + ep)
+        settings = Settings(
+            archive_root=str(self.root),
+            room_id="office",
+            transcribe=True,
+            push_url=subpath_url,
+            push_token=FIXTURE["token"],
+            push_endpoint_id="",
+            push_timezone=FIXTURE["timezone"],
+            push_timeout_sec=1.0,
+            push_retry_sec=0.05,
+        )
+        self.assertTrue(push_configured(settings))
+        with patch.object(capture, "resolve_ffmpeg", return_value=None):
+            cap = capture.Capture(settings, auto_server=False)
+        self.assertIsNotNone(cap.pusher)
+        self.assertEqual(cap.pusher.queue.endpoint_id, ep)
+        record = self.stamped("valid_dialogue", endpoint_id=ep)
+        self.assertTrue(cap.pusher.enqueue_record(record))
+        with self.assertLogs("office_asr.push", level="INFO") as logs:
+            self.assertTrue(cap.pusher.pump_once())
+        joined = "\n".join(logs.output)
+        self.assertIn("已推送分段 %s（inserted=1，cursor=1）" % record["segment_id"][:8], joined)
+        self.assertNotIn(FIXTURE["token"], joined)
+        self.assertNotIn(record["full_text"], joined)
+        # 新队列再次发送相同段号与正文时，接收端返回 inserted=0
+        dup_settings = Settings(**{**vars(settings), "archive_root": str(self.root / "dup")})
+        dup_pusher = Pusher(dup_settings)
+        self.assertTrue(dup_pusher.enqueue_record(record))
+        with self.assertLogs("office_asr.push", level="INFO") as logs:
+            self.assertTrue(dup_pusher.pump_once())
+        self.assertIn("已推送分段 %s（inserted=0，cursor=1）" % record["segment_id"][:8], "\n".join(logs.output))
+
+    def test_invalid_push_urls_rejected(self):
+        ep = FIXTURE["endpoint_a"]
+        bad_urls = [
+            "",
+            "ftp://nas.example.com/local-audio-archive/push/" + ep,
+            "https://nas.example.com/other/path/" + ep,
+            "https://nas.example.com/local-audio-archive/push/",
+            "https://nas.example.com/local-audio-archive/push/" + ep + "/",
+            "https://nas.example.com/local-audio-archive/push/" + ep + "/extra",
+            "https://nas.example.com/local-audio-archive/push/" + ep + "?token=secret",
+            "https://nas.example.com/local-audio-archive/push/" + ep + "#",
+            "https://nas.example.com/local-audio-archive/push/" + ep + "#frag",
+            "https://nas.example.com/local-audio-archive/push/../" + ep,
+            "https://nas.example.com/um11/../local-audio-archive/push/" + ep,
+            "https://nas.example.com/local-audio-archive/push/./" + ep,
+            "https://nas.example.com/local-audio-archive/push/ep%2d1",
+            "https://nas.example.com/local-audio-archive/push%2f" + ep,
+            "https://nas.example.com//local-audio-archive/push/" + ep,
+            "https://nas.example.com/local-audio-archive/push/bad$id",
+            "https://nas.example.com/local-audio-archive/push/ep..1",
+            "https://nas.example.com/local-audio-archive/push/a/local-audio-archive/push/b",
+            "https://nas.example.com/local-audio-archive/push\\/" + ep,
+        ]
+        for url in bad_urls:
+            with self.subTest(url=url):
+                with self.assertRaises(ValueError):
+                    resolve_push_endpoint_id(url, "")
+                settings = Settings(
+                    archive_root=str(self.root),
+                    push_url=url,
+                    push_token=FIXTURE["token"],
+                    push_endpoint_id="",
+                )
+                self.assertFalse(push_configured(settings))
+
+        # 显式传入带标准路径但含查询串的 URL 同样报错
+        with self.assertRaises(ValueError):
+            resolve_push_endpoint_id(
+                "https://nas.example.com/local-audio-archive/push/" + ep + "?a=1", ep
+            )
+
+    def test_mismatched_explicit_endpoint_id_aborts_startup(self):
+        from office_asr import capture
+        url = "https://nas.example.com/um11/local-audio-archive/push/" + FIXTURE["endpoint_a"]
+        with self.assertRaises(ValueError):
+            resolve_push_endpoint_id(url, FIXTURE["endpoint_b"])
+        settings = Settings(
+            archive_root=str(self.root),
+            transcribe=True,
+            push_url=url,
+            push_token=FIXTURE["token"],
+            push_endpoint_id=FIXTURE["endpoint_b"],
+        )
+        with self.assertRaises(ValueError):
+            Pusher(settings)
+        with patch.object(capture, "resolve_ffmpeg", return_value=None):
+            with self.assertRaises(ValueError):
+                capture.Capture(settings, auto_server=False)
+        self.assertFalse((self.root / "push_state").exists())
+
+    def test_startup_summary_log_is_redacted(self):
+        ep = FIXTURE["endpoint_a"]
+        token = FIXTURE["token"]
+        settings = Settings(
+            archive_root=str(self.root),
+            push_url="https://user:pass@nas.example.com:8443/um11/local-audio-archive/push/" + ep,
+            push_token=token,
+            push_endpoint_id="",
+            push_timeout_sec=0.5,
+            push_retry_sec=0.5,
+        )
+        self.assertEqual(
+            redact_push_url(settings.push_url, secret=token),
+            "https://nas.example.com:8443/um11/local-audio-archive/push",
+        )
+        pusher = Pusher(settings)
+        pusher.enqueue_record(self.stamped("valid_dialogue", endpoint_id=ep))
+        pusher.queue.set_halted(True)
+        with patch.object(pusher, "_loop", return_value=None), \
+             self.assertLogs("office_asr.push", level="INFO") as logs:
+            pusher.start()
+            pusher.stop()
+        text = "\n".join(logs.output)
+        self.assertIn("https://nas.example.com:8443/um11/local-audio-archive/push", text)
+        self.assertIn("endpoint_id=" + ep, text)
+        self.assertIn("pending=1", text)
+        self.assertIn("halted=True", text)
+        self.assertNotIn(token, text)
+        self.assertNotIn("user:pass", text)
+        self.assertNotIn("今天下午先把方案定下来", text)
+
+    def test_redirect_mismatch_and_conflict_diagnostic_logs(self):
+        token = FIXTURE["token"]
+        ep = FIXTURE["endpoint_a"]
+        record = self.stamped("valid_dialogue", endpoint_id=ep)
+        self.settings.push_url = "https://nas.example.com/um11/local-audio-archive/push/" + ep
+        pusher = Pusher(self.settings)
+        pusher.enqueue_record(record)
+
+        self.assertEqual(
+            redact_location("https://user:pw@sso.example.com:9443/login?next=/a&tok=" + token + "#h", secret=token),
+            "sso.example.com:9443/login",
+        )
+        self.assertEqual(redact_location("/auth/login?from=push", secret=token), "/auth/login")
+        self.assertEqual(redact_location("", secret=token), "(无 Location)")
+
+        # 301/302/303/307/308 重定向警告（脱敏 Location，无 token / 正文）
+        for code in (301, 302, 303, 307, 308):
+            reply = Mock(
+                status_code=code,
+                headers={"Location": "https://user:pw@sso.example.com/login?token=" + token + "&next=/x#f"},
+            )
+            with self.subTest(redirect=code), \
+                 patch("requests.Session.post", return_value=reply), \
+                 self.assertLogs("office_asr.push", level="WARNING") as logs:
+                self.assertFalse(pusher.pump_once())
+            joined = "\n".join(logs.output)
+            self.assertIn("HTTP %d" % code, joined)
+            self.assertIn("sso.example.com/login", joined)
+            self.assertIn("反向代理登录门拦截", joined)
+            self.assertIn("POST .../local-audio-archive/push/*", joined)
+            self.assertIn("Authorization", joined)
+            self.assertNotIn(token, joined)
+            self.assertNotIn("user:pw", joined)
+            self.assertNotIn("next=/x", joined)
+            self.assertNotIn(record["full_text"], joined)
+
+        # 回执字段不匹配：输出脱敏顶层 keys 列表（非 dict 输出类型名）
+        for body, expected in (
+            ({"inserted": 1, "unexpected": record["full_text"]}, "keys=['inserted', 'unexpected']"),
+            ({"endpoint_id": ep, "external_uid": record["segment_id"], "status": "conflict"},
+             "keys=['endpoint_id', 'external_uid', 'status']"),
+            (["bad", record["full_text"]], "type=list"),
+            (None, "type=NoneType"),
+        ):
+            reply = Mock(status_code=200, headers={})
+            reply.json.return_value = body
+            with self.subTest(receipt=body), \
+                 patch("requests.Session.post", return_value=reply), \
+                 self.assertLogs("office_asr.push", level="WARNING") as logs:
+                self.assertFalse(pusher.pump_once())
+            joined = "\n".join(logs.output)
+            self.assertIn(expected, joined)
+            self.assertNotIn(token, joined)
+            self.assertNotIn(record["full_text"], joined)
+
+        # 409 同号异稿冲突：ERROR 日志，保留队首不推进游标
+        reply_409 = Mock(status_code=409, headers={})
+        with patch("requests.Session.post", return_value=reply_409), \
+             self.assertLogs("office_asr.push", level="ERROR") as logs:
+            self.assertFalse(pusher.pump_once())
+        joined = "\n".join(logs.output)
+        self.assertIn("409", joined)
+        self.assertIn("同号异稿冲突", joined)
+        self.assertIn("人工排查", joined)
+        self.assertNotIn(token, joined)
+        self.assertNotIn(record["full_text"], joined)
+        self.assertEqual(pusher.queue.cursor_seq, 0)
+        self.assertEqual(pusher.queue.next_sendable()["external_uid"], record["segment_id"])
+
+    def test_doctor_push_unconfigured_and_readonly_queue_and_probe_branches(self):
+        import requests
+        from office_asr import cli
+
+        def run_doctor_push(settings):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                result = cli._doctor_push(settings)
+            return result, out.getvalue()
+
+        # 未配置分支
+        unconf = Settings(archive_root=str(self.root), push_url="", push_token="", push_endpoint_id="")
+        ok, text = run_doctor_push(unconf)
+        self.assertTrue(ok)
+        self.assertIn("未启用", text)
+        self.assertFalse((self.root / "push_state").exists())
+
+        # 配置不全分支
+        partial = Settings(archive_root=str(self.root), push_url="https://nas.example.com/local-audio-archive/push/" + FIXTURE["endpoint_a"],
+                           push_token="", push_endpoint_id="")
+        ok, text = run_doctor_push(partial)
+        self.assertFalse(ok)
+        self.assertIn("❌", text)
+
+        # 接入点不一致分支
+        mismatch = Settings(
+            archive_root=str(self.root),
+            push_url="https://nas.example.com/um11/local-audio-archive/push/" + FIXTURE["endpoint_a"],
+            push_token=FIXTURE["token"],
+            push_endpoint_id=FIXTURE["endpoint_b"],
+        )
+        ok, text = run_doctor_push(mismatch)
+        self.assertFalse(ok)
+        self.assertIn("不一致", text)
+
+        # 只读检查：无队列目录时不创建目录
+        ep = FIXTURE["endpoint_a"]
+        configured = Settings(
+            archive_root=str(self.root),
+            push_url="https://nas.example.com/um11/local-audio-archive/push/" + ep,
+            push_token=FIXTURE["token"],
+            push_endpoint_id="",
+            push_timeout_sec=1.5,
+        )
+        self.assertEqual(read_queue_status(self.root, ep),
+                         {"exists": False, "pending": 0, "pending_review": 0, "halted": False})
+        self.assertFalse((self.root / "push_state").exists())
+
+        # 写入合成队列状态以验证只读统计
+        q = PushQueue(self.root, ep)
+        r1 = self.stamped("valid_short_answer", endpoint_id=ep)
+        r2 = self.stamped("valid_dialogue", endpoint_id=ep)
+        q.enqueue(build_payload(r1))
+        q.enqueue(build_payload(r2))
+        q.mark_pending_review(r1["segment_id"], "归属待核")
+        q.set_halted(True)
+        self.assertEqual(read_queue_status(self.root, ep),
+                         {"exists": True, "pending": 1, "pending_review": 1, "halted": True})
+
+        # 探针各状态码与网络/TLS 异常分支
+        cases = [
+            (Mock(status_code=400, headers={}), True, "✅", "连通且鉴权通过"),
+            (Mock(status_code=401, headers={}), False, "❌", "密钥无效或接入点停用"),
+            (Mock(status_code=403, headers={}), False, "❌", "密钥无效或接入点停用"),
+            (Mock(status_code=302, headers={"Location": "https://sso.example.com/login?tok=" + FIXTURE["token"]}),
+             False, "❌", "sso.example.com/login"),
+            (Mock(status_code=404, headers={}), False, "❌", "路径或方法未放行"),
+            (Mock(status_code=405, headers={}), False, "❌", "路径或方法未放行"),
+            (Mock(status_code=200, headers={}), False, "❌", "非预期状态"),
+            (requests.exceptions.SSLError("cert fail"), False, "❌", "TLS"),
+            (requests.exceptions.ConnectionError("refused"), False, "❌", "连接失败"),
+            (requests.exceptions.Timeout("timed out"), False, "❌", "超时"),
+        ]
+        for effect, expected_ok, icon, needle in cases:
+            with self.subTest(effect=repr(effect)):
+                mock_post = Mock(side_effect=effect) if isinstance(effect, Exception) else Mock(return_value=effect)
+                with patch("requests.Session.post", mock_post):
+                    ok, text = run_doctor_push(configured)
+                self.assertEqual(ok, expected_ok)
+                self.assertIn(icon, text)
+                self.assertIn(needle, text)
+                self.assertIn("pending=1，pending_review=1，halted=True", text)
+                self.assertNotIn(FIXTURE["token"], text)
+                # 确认零副作用探针参数
+                call = mock_post.call_args
+                self.assertEqual(call.kwargs["json"], {})
+                self.assertEqual(call.kwargs["headers"]["Authorization"], "Bearer " + FIXTURE["token"])
+                self.assertFalse(call.kwargs["allow_redirects"])
+                self.assertEqual(call.kwargs["timeout"], 1.5)
+
+        # 验证 trust_env=False
+        captured_trust_env = []
+        real_post = Mock(return_value=Mock(status_code=400, headers={}))
+        def fake_post(session_self, *args, **kwargs):
+            captured_trust_env.append(session_self.trust_env)
+            return real_post(*args, **kwargs)
+        with patch("requests.Session.post", new=fake_post):
+            res = probe_push(configured)
+        self.assertTrue(res["ok"])
+        self.assertEqual(captured_trust_env, [False])
+
+        # 验证 cmd_doctor 退出码随推送探针结果变化
+        import types
+        from office_asr import archive, capture, devices, transcribe
+        fake_mod = types.SimpleNamespace(__version__="0.0.0")
+        with patch.object(transcribe, "pick_compute_device", return_value="cpu"), \
+             patch.object(archive, "resolve_ffmpeg", return_value="/usr/bin/ffmpeg"), \
+             patch.object(devices, "list_input_devices", return_value=[]), \
+             patch.object(capture, "port_open", return_value=False), \
+             patch("importlib.import_module", return_value=fake_mod):
+            cfg_ok = self.root / "doctor_ok.json"
+            cfg_ok.write_text(json.dumps({
+                "archive_root": str(self.root),
+                "push_url": configured.push_url,
+                "push_token": FIXTURE["token"],
+                "bank_path": "",
+            }), encoding="utf-8")
+            with patch.object(requests.Session, "post", return_value=Mock(status_code=400, headers={})), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.main(["doctor", "--config", str(cfg_ok)]), 0)
+            with patch.object(requests.Session, "post", return_value=Mock(status_code=401, headers={})), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.main(["doctor", "--config", str(cfg_ok)]), 1)
