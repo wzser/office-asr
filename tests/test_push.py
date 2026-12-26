@@ -656,6 +656,9 @@ class PushContractTest(unittest.TestCase):
             "https://user:pass@nas.example.com/local-audio-archive/push/" + ep,
             "https://@nas.example.com/local-audio-archive/push/" + ep,
             "https://nas.example.com:noport/local-audio-archive/push/" + ep,
+            "https://nas.example.com:/local-audio-archive/push/" + ep,
+            "https://example.invalid:/um11/local-audio-archive/push/a",
+            "https://[::1]:/local-audio-archive/push/" + ep,
             "https://nas.example.com:65536/local-audio-archive/push/" + ep,
             "https://nas.example.com:0/local-audio-archive/push/" + ep,
             "https://nas.example.com/\u3000/local-audio-archive/push/" + ep,
@@ -734,6 +737,46 @@ class PushContractTest(unittest.TestCase):
         )
         cfg = resolve_push_config(padded)
         self.assertEqual((cfg.url, cfg.token, cfg.endpoint_id), (clean_url, token, ep))
+        # PushConfig 全字段均隐去 repr（含 endpoint_id）
+        overlap_cfg = resolve_push_config(Settings(
+            archive_root=str(self.root),
+            push_url=receiver.url.replace("/push", "/um11/local-audio-archive/push/" + token),
+            push_token=token,
+            push_endpoint_id="",
+        ))
+        self.assertNotIn(token, repr(overlap_cfg))
+        self.assertEqual(repr(overlap_cfg), "PushConfig()")
+
+        # DEBUG 日志级别下 urllib3/requests 不得向控制台或日志文件泄露含重叠凭据的 POST 路径
+        log_file = self.root / "debug.log"
+        overlap_url = receiver.url.replace("/push", "/um11/local-audio-archive/push/" + token)
+        overlap_settings = Settings(
+            archive_root=str(self.root / "dbg_q"),
+            push_url=overlap_url,
+            push_token=token,
+            push_endpoint_id="",
+            log_level="DEBUG",
+            log_file=str(log_file),
+            push_timeout_sec=1.0,
+            push_retry_sec=0.05,
+        )
+        receiver.status_code = 200
+        stdout_buf = io.StringIO()
+        import logging as _logging
+        try:
+            with contextlib.redirect_stdout(stdout_buf):
+                cli._setup_logging(overlap_settings)
+                dbg_pusher = Pusher(overlap_settings)
+                dbg_rec = self.stamped("valid_dialogue", endpoint_id=token)
+                dbg_pusher.enqueue_record(dbg_rec)
+                with patch.object(dbg_pusher, "_loop", return_value=None):
+                    dbg_pusher.start()
+                    dbg_pusher.stop()
+                self.assertTrue(dbg_pusher.pump_once())
+        finally:
+            _logging.basicConfig(force=True)
+        self.assertNotIn(token, stdout_buf.getvalue())
+        self.assertNotIn(token, log_file.read_text(encoding="utf-8"))
         # probe 与实际发送均使用规范化后的 url 与 token（无 %20、无 401 paused）
         receiver.status_code = 400
         res = probe_push(padded)
@@ -857,8 +900,41 @@ class PushContractTest(unittest.TestCase):
         )
         self.assertEqual(redact_location("/auth/login?from=push", secret=token), "/auth/***")
         self.assertEqual(redact_location("/login?from=push", secret=token), "/login")
-        self.assertEqual(redact_location("http://127.0.0.1:SYNTHETIC/login?next=HIDDEN", secret=token), "(无效 Location)")
+        self.assertEqual(redact_location("http://127.0.0.1:SYNTHETIC/login?next=HIDDEN", secret=token), "<invalid-host>")
+        self.assertEqual(redact_location("https://example.invalid;jsessionid=TEMP123/login", secret=token), "<invalid-host>")
+        self.assertEqual(redact_location("https://host%3Fticket%3DTEMP123/login", secret=token), "<invalid-host>")
+        self.assertEqual(redact_location("https://example.invalid\\secret/login", secret=token), "<invalid-host>")
+        self.assertEqual(redact_location("https://example.invalid:/login", secret=token), "<invalid-host>")
         self.assertEqual(redact_location("", secret=token), "(无 Location)")
+
+        # 回环响应返回含畸形 host 的 302 Location：doctor 与 pump_once 均输出 <invalid-host> 且零泄露
+        bad_host_receiver = self.start_receiver()
+        bad_host_receiver.status_code = 302
+        bad_host_url = bad_host_receiver.url.replace("/push", "/um11/local-audio-archive/push/" + ep)
+        self.settings.push_url = bad_host_url
+        for bad_loc in (
+            "https://example.invalid;jsessionid=TEMP123/login",
+            "https://host%3Fticket%3DTEMP123/login",
+            "https://example.invalid\\secret/login",
+        ):
+            bad_host_receiver.response_headers = {"Location": bad_loc}
+            with self.subTest(bad_loc=bad_loc), \
+                 self.assertLogs("office_asr.push", level="WARNING") as logs:
+                self.assertFalse(pusher.pump_once())
+            joined = "\n".join(logs.output)
+            self.assertIn("<invalid-host>", joined)
+            self.assertNotIn("TEMP123", joined)
+            self.assertNotIn("jsessionid", joined)
+            self.assertNotIn("ticket", joined)
+            self.assertNotIn("secret", joined)
+            bad_probe = probe_push(self.settings)
+            self.assertFalse(bad_probe["ok"])
+            self.assertIn("<invalid-host>", bad_probe["summary"])
+            self.assertNotIn("TEMP123", bad_probe["summary"])
+            self.assertNotIn("jsessionid", bad_probe["summary"])
+            self.assertNotIn("ticket", bad_probe["summary"])
+            self.assertNotIn("secret", bad_probe["summary"])
+        self.settings.push_url = "https://nas.example.com/um11/local-audio-archive/push/" + ep
 
         # 301/302/303/307/308 重定向警告（仅 scheme://host[:port] + 极简静态首段，无参数/动态段/token/正文）
         for code in (301, 302, 303, 307, 308):
@@ -1104,3 +1180,107 @@ class PushContractTest(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in db_path.parent.iterdir()), before_files)
         self.assertEqual(db_path.read_bytes(), before_bytes)
         self.assertEqual(db_path.stat().st_mtime_ns, before_mtime)
+
+    def test_wal_snapshot_consistency_and_permission_error(self):
+        import shutil as _shutil
+        from office_asr import cli
+        ep = FIXTURE["endpoint_a"]
+        root = self.root / "wal_race"
+        q = PushQueue(root, ep)
+        r1 = self.stamped("valid_short_answer", endpoint_id=ep)
+        r2 = self.stamped("valid_dialogue", endpoint_id=ep)
+        q.enqueue(build_payload(r1))
+        q.mark_pending_review(r1["segment_id"], "归属待核")
+        db_path = root / "push_state" / "queue.sqlite3"
+        writer = sqlite3.connect(db_path)
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("BEGIN IMMEDIATE")
+        payload_json = json.dumps(build_payload(r2), ensure_ascii=False, sort_keys=True)
+        writer.execute(
+            "INSERT INTO items(endpoint_id,seq,external_uid,payload,fingerprint,status) "
+            "VALUES (?,?,?,?,?,'pending')",
+            (ep, 2, r2["segment_id"], payload_json, "fp2"),
+        )
+        writer.execute("UPDATE points SET halted=1 WHERE endpoint_id=?", (ep,))
+        # 再入一条确保最终为 pending=2, pending_review=1, halted=True
+        r3 = self.stamped("valid_dialogue", endpoint_id=ep)
+        r3["segment_id"] = "b" * 32
+        writer.execute(
+            "INSERT INTO items(endpoint_id,seq,external_uid,payload,fingerprint,status) "
+            "VALUES (?,?,?,?,?,'pending')",
+            (ep, 3, r3["segment_id"], json.dumps(build_payload(r3), ensure_ascii=False, sort_keys=True), "fp3"),
+        )
+        writer.commit()
+
+        # 场景 1：在复制主库后、复制 -wal 前关闭最后写连接（触发自动 checkpoint 删除 -wal），重试后应读到最新 2/1/True
+        real_copyfile = _shutil.copyfile
+        closed_once = {"done": False}
+        def close_between_copies(src, dst):
+            res = real_copyfile(src, dst)
+            if Path(src) == db_path and not closed_once["done"]:
+                closed_once["done"] = True
+                writer.close()
+            return res
+
+        with patch("office_asr.push.shutil.copyfile", side_effect=close_between_copies):
+            state = read_queue_status(root, ep)
+        self.assertTrue(closed_once["done"])
+        self.assertEqual(state, {"exists": True, "pending": 2, "pending_review": 1, "halted": True})
+        self.assertEqual(sorted(p.name for p in db_path.parent.iterdir()), ["queue.sqlite3"])
+
+        # 场景 2：持续 wal_checkpoint(TRUNCATE) 导致每次重试签名都变化，必须明确报错退出非 0
+        writer2 = sqlite3.connect(db_path)
+        writer2.execute("PRAGMA journal_mode=WAL")
+        writer2.execute("PRAGMA wal_autocheckpoint=0")
+        seq_counter = {"n": 10}
+        def mutate_every_copy(src, dst):
+            res = real_copyfile(src, dst)
+            if Path(src) == db_path:
+                seq_counter["n"] += 1
+                writer2.execute("UPDATE points SET halted=? WHERE endpoint_id=?", (seq_counter["n"] % 2, ep))
+                writer2.commit()
+                writer2.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            return res
+
+        try:
+            with patch("office_asr.push.shutil.copyfile", side_effect=mutate_every_copy):
+                with self.assertRaises(sqlite3.OperationalError):
+                    read_queue_status(root, ep)
+            settings = Settings(
+                archive_root=str(root),
+                push_url="https://nas.example.com/um11/local-audio-archive/push/" + ep,
+                push_token=FIXTURE["token"],
+                push_endpoint_id="",
+            )
+            out = io.StringIO()
+            with patch("office_asr.push.shutil.copyfile", side_effect=mutate_every_copy), \
+                 patch("requests.Session.post", return_value=Mock(status_code=400, headers={})), \
+                 contextlib.redirect_stdout(out):
+                self.assertFalse(cli._doctor_push(settings))
+            self.assertIn("队列读取失败", out.getvalue())
+        finally:
+            writer2.close()
+
+        # 场景 3：无权限目录不得误报“未创建/0/0/False”（非 root 运行）
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            locked_root = self.root / "locked_arch"
+            locked_dir = locked_root / "push_state"
+            locked_dir.mkdir(parents=True)
+            PushQueue(locked_root, ep)
+            os.chmod(locked_dir, 0o000)
+            try:
+                settings = Settings(
+                    archive_root=str(locked_root),
+                    push_url="https://nas.example.com/um11/local-audio-archive/push/" + ep,
+                    push_token=FIXTURE["token"],
+                    push_endpoint_id="",
+                )
+                out = io.StringIO()
+                with patch("requests.Session.post", return_value=Mock(status_code=400, headers={})), \
+                     contextlib.redirect_stdout(out):
+                    self.assertFalse(cli._doctor_push(settings))
+                self.assertIn("队列读取失败", out.getvalue())
+                self.assertNotIn("尚未创建", out.getvalue())
+            finally:
+                os.chmod(locked_dir, 0o700)

@@ -7,9 +7,9 @@
 现在只需配置 `OFFICE_ASR_PUSH_URL` 与 `OFFICE_ASR_PUSH_TOKEN`（或配置文件中的 `push_url` 与 `push_token`）两项即可；`push_endpoint_id` 留空时，设备会从标准路径 `.../local-audio-archive/push/<id>`（支持任意子路径前缀，例如 `/um11/local-audio-archive/push/<id>`）自动解析 `<id>`。
 
 - **ID 字符集与长度**：须为 1～128 位，以字母或数字开头，仅允许 `[A-Za-z0-9._-]`，且不允许出现 `..`。早期非标准路由（如 `/push`）若曾使用 `_` 开头等不满足新规则的 ID，需先迁移为合规 ID。
-- **URL 与 Token 校验**：拒绝 userinfo（用户名/密码）、无效端口（须为 `1..65535` 整数）、查询串、锚点、路径穿越（`.` / `..`）、百分号编码、非 ASCII、内部空白、控制字符、反斜杠或 `<`/`>`；外层空白由 `resolve_push_config` 在启动、探测与实发前统一规范化。
+- **URL 与 Token 校验**：`push_token`（`OFFICE_ASR_PUSH_TOKEN`）仅经私有配置文件或环境变量提供，`push_url` 同时支持 `--push-url` 参数。拒绝 userinfo（用户名/密码）、显式空端口（如 `https://host:/...`）与无效端口（须为 `1..65535` 整数）、查询串、锚点、路径穿越（`.` / `..`）、百分号编码、非 ASCII、内部空白、控制字符、反斜杠或 `<`/`>`；外层空白由 `resolve_push_config` 在启动、探测与实发前统一规范化。
 - **旧配置兼容边界**：兼容显式配置合规 `OFFICE_ASR_PUSH_ENDPOINT_ID` 的三项写法；标准前缀 `/local-audio-archive/push` 缺少末段 `<id>` 一律拒收，显式值与标准路径末尾不一致时启动直接报错中止。非标准自定义路由（不包含 `/local-audio-archive/push`）仅在显式提供合规 `push_endpoint_id` 时保留兼容，不作末尾段比对。
-- **配置与异常脱敏**：`Settings.push_url` 与 `Settings.push_token` 均已关闭 `repr`，`office-asr config` 遮盖凭证并脱敏 URL（且若 `endpoint_id` 与凭证相同或包含凭证则显示 `***`），校验错误统一使用不含原始输入值的固定文本并抑制原异常链。
+- **配置与异常脱敏**：`Settings` 与 `PushConfig` 的 `push_url`、`push_token`、`push_endpoint_id` 均已关闭 `repr`，`office-asr config` 遮盖凭证并脱敏 URL（且若 `endpoint_id` 与凭证相同或包含凭证则显示 `***`），`urllib3` / `requests` logger 固定不低于 `WARNING`（防止 `DEBUG` 写出完整 POST 路径），校验错误统一使用不含原始输入值的固定文本并抑制原异常链。
 
 ## 与接收端的差异
 
@@ -67,7 +67,7 @@ Authorization: Bearer <仅作占位>
 - **诊断日志（均脱敏，不输出 `push_token`、原始未知键名、动态跳转路径或转写正文）**：
   - 启动推送器时输出 1 条 `INFO` 摘要，包含脱敏目标 `scheme://host[:port]/path-prefix`、`endpoint_id`（与凭证重叠时遮盖为 `***`）、当前 `pending` 数与 `halted` 状态。
   - ack 成功时输出 1 条 `INFO`：`📤 已推送分段 <uid[:8]>（inserted=1|0，cursor=<seq>）`。
-  - 收到 `301/302/303/307/308` 时输出 `WARNING`，仅记录脱敏 `Location` 的 `scheme://host[:port]` 与允许的极简静态首段（如 `/login`、`/signin`、`/sso`），剥离 `;params`、动态多段路径、查询串、锚点与百分号编码，提示疑似反向代理登录门拦截，并为 `POST .../local-audio-archive/push/*` 放行并透传 `Authorization`。畸形重定向头触发 `ValueError` 时输出固定脱敏警告并保留队首。
+  - 收到 `301/302/303/307/308` 时输出 `WARNING`，仅记录脱敏 `Location` 的合法 `scheme://host[:port]` 与允许的极简静态首段（如 `/login`、`/signin`、`/sso`）；不合法主机（含 `;`、`%`、`\`、空白或无效/空端口）输出 `<invalid-host>`；剥离 `;params`、动态多段路径、查询串、锚点与百分号编码，提示疑似反向代理登录门拦截，并为 `POST .../local-audio-archive/push/*` 放行并透传 `Authorization`。畸形重定向头触发 `ValueError` 时输出固定脱敏警告并保留队首。
   - 回执形状或标识不匹配时输出 `WARNING`，仅输出命中的白名单契约键名集合与未知键数量（`known_keys=[...], unknown_keys=<n>`；非对象时记录类型名），严禁打印未知顶层键名。
   - 收到 HTTP `409` 时输出 `ERROR`，说明同号异稿冲突、保留队首不推进游标，需人工排查。
 - 断网、服务重启、丢回执及其他未确认情况保留队首，按 `push_retry_sec` 重试原载荷，单次请求超时由 `push_timeout_sec` 控制。一次只发送一段，网络不占用台账或队列事务。换目标仍使用该点的同一队列。401/403 排障后用 `run --resume-push` 恢复，仍须接收方重新鉴权。

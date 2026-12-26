@@ -65,14 +65,19 @@ def _settings(args):
 
 def _setup_logging(settings, status=None):
     from .status import StatusAwareHandler
+    effective_level = getattr(logging, settings.log_level.upper(), logging.INFO)
     handlers = [StatusAwareHandler(sys.stdout, status=status)]
     if settings.log_file:
         Path(settings.log_file).expanduser().parent.mkdir(parents=True, exist_ok=True)
         handlers.append(logging.FileHandler(settings.log_file, encoding="utf-8"))
     logging.basicConfig(
-        level=getattr(logging, settings.log_level.upper(), logging.INFO),
+        level=effective_level,
         format="%(asctime)s %(levelname)s %(message)s",
         datefmt="%H:%M:%S", handlers=handlers, force=True)
+    # 阻断 HTTP 客户端在 DEBUG 级别写出含完整请求路径（可能与凭据重叠）的日志。
+    http_level = max(effective_level, logging.WARNING)
+    for name in ("urllib3", "urllib3.connectionpool", "requests"):
+        logging.getLogger(name).setLevel(http_level)
 
 
 def _base_url(endpoint):

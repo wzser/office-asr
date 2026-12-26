@@ -153,7 +153,7 @@ office-asr run MCP01 --endpoint http://192.168.1.10:8005/transcribe
 
 ## 可选的录音库文字推送
 
-默认仅本机归档。需要送稿时，只需在录音端设置 `push_url` 和 `push_token`（或 `OFFICE_ASR_PUSH_URL` 和 `OFFICE_ASR_PUSH_TOKEN`）两项即可；当 `push_url` 符合 `.../local-audio-archive/push/<id>`（支持任意子路径前缀，如 `/um11/local-audio-archive/push/<id>`）时，程序会自动解析 `endpoint_id`。`endpoint_id` 须为 1～128 位，以字母或数字开头，仅允许 `[A-Za-z0-9._-]` 且不含 `..`。仍兼容显式提供合法 `push_endpoint_id`（`OFFICE_ASR_PUSH_ENDPOINT_ID`）的三项配置；标准路径下若显式值与 URL 末尾不一致或标准前缀缺少末段 `<id>`，启动会直接报错中止。非标准自定义路由（如本地测试的 `/push`）仅在显式提供合规 `push_endpoint_id` 时保留兼容，不作末尾段比对。URL 拒绝 userinfo（用户名/密码）、无效端口（须为 `1..65535`）、查询串、锚点、路径穿越 `..`、百分号编码、非 ASCII、空白、控制字符、反斜杠或 `<`/`>`；外层空白在解析、探测与实发前统一规范化。凭证与 URL 仅通过私有配置文件或环境变量提供，`office-asr config` 会遮盖凭证并脱敏 URL。配置不全或启用 `--no-transcribe` 时不会发稿。
+默认仅本机归档。需要送稿时，只需在录音端设置 `push_url` 和 `push_token`（或 `OFFICE_ASR_PUSH_URL` 和 `OFFICE_ASR_PUSH_TOKEN`）两项即可；当 `push_url` 符合 `.../local-audio-archive/push/<id>`（支持任意子路径前缀，如 `/um11/local-audio-archive/push/<id>`）时，程序会自动解析 `endpoint_id`。`endpoint_id` 须为 1～128 位，以字母或数字开头，仅允许 `[A-Za-z0-9._-]` 且不含 `..`。仍兼容显式提供合法 `push_endpoint_id`（`OFFICE_ASR_PUSH_ENDPOINT_ID`）的三项配置；标准路径下若显式值与 URL 末尾不一致或标准前缀缺少末段 `<id>`，启动会直接报错中止。非标准自定义路由（如本地测试的 `/push`）仅在显式提供合规 `push_endpoint_id` 时保留兼容，不作末尾段比对。URL 拒绝 userinfo（用户名/密码）、显式空端口与无效端口（须为 `1..65535`）、查询串、锚点、路径穿越 `..`、百分号编码、非 ASCII、空白、控制字符、反斜杠或 `<`/`>`；外层空白在解析、探测与实发前统一规范化。`push_token` 仅通过私有配置文件或环境变量提供（不暴露命令行参数）；`push_url` 同时支持私有配置文件、环境变量与 `--push-url` 参数。`office-asr config` 会遮盖凭证并脱敏 URL。配置不全或启用 `--no-transcribe` 时不会发稿。
 
 每段有效转写落盘后按原序异步送出。单句短答保留，空转写与原有短杂音过滤不变。断网或接收端重启期间录音继续，重启同一归档目录和接入点后续送未确认项。请将 `push_state/` 与台账放在同一持久卷上，勿单独删除或替换队列。手动 `run --file` 复用相同配置。同一归档目录和接入点再次回放相同文件、相同切片时沿用原号，不自动扫描旧稿。
 

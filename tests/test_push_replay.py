@@ -123,7 +123,12 @@ class ReplayTest(unittest.TestCase):
         url = receiver.url.replace("/push", subpath)
         PushQueue(self.root, ep).set_halted(True)
         PushQueue(self.root, other_ep).set_halted(True)
+        fake_home = self.root / "fake_home"
+        fake_home.mkdir()
+        empty_cfg = self.root / "empty.json"
+        empty_cfg.write_text("{}", encoding="utf-8")
         env = {
+            "HOME": str(fake_home),
             "OFFICE_ASR_PUSH_URL": url,
             "OFFICE_ASR_PUSH_TOKEN": SAMPLES["token"],
         }
@@ -138,9 +143,9 @@ class ReplayTest(unittest.TestCase):
             replay("A", self.root)
             self.assertEqual(len(receiver.requests), 0)
             self.assertEqual(len(PushQueue(self.root, ep).pending_in_order()), 2)
-            # --resume-push 仅恢复目标点 ep，不影响 other_ep
+            # --resume-push 仅恢复目标点 ep，不影响 other_ep（显式传空配置隔离真实用户配置）
             with patch.object(capture.Capture, "run"):
-                cli.main(["run", "--archive-root", str(self.root), "--resume-push"])
+                cli.main(["run", "--config", str(empty_cfg), "--archive-root", str(self.root), "--resume-push"])
             self.assertFalse(PushQueue(self.root, ep).halted)
             self.assertTrue(PushQueue(self.root, other_ep).halted)
             # 重新回放发送已入队的两段

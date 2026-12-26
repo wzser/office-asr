@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import logging
 import math
+import os
 import re
 import shutil
 import sqlite3
@@ -34,11 +36,16 @@ _SAFE_STATIC_REDIRECT_SEGMENTS = frozenset({
 })
 
 
+_DNS_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+_DNS_NAME_RE = re.compile(r"^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*$")
+_WAL_SNAPSHOT_ATTEMPTS = 3
+
+
 @dataclass(frozen=True)
 class PushConfig:
     url: str = field(repr=False)
     token: str = field(repr=False)
-    endpoint_id: str
+    endpoint_id: str = field(repr=False)
 
 
 def _safe_urlsplit(raw):
@@ -48,7 +55,35 @@ def _safe_urlsplit(raw):
         return None
 
 
+def _has_empty_port(parsed):
+    netloc = parsed.netloc or ""
+    hostpart = netloc.rsplit("@", 1)[-1]
+    if hostpart.startswith("["):
+        end = hostpart.find("]")
+        if end == -1:
+            return True
+        return hostpart[end + 1:] == ":"
+    return hostpart.endswith(":")
+
+
+def _is_valid_host(hostname):
+    if not hostname or len(hostname) > 253:
+        return False
+    if any(ord(c) <= 32 or ord(c) >= 127 for c in hostname):
+        return False
+    try:
+        ipaddress.ip_address(hostname)
+        return True
+    except ValueError:
+        pass
+    if not _DNS_NAME_RE.match(hostname):
+        return False
+    return all(_DNS_LABEL_RE.match(label) for label in hostname.split("."))
+
+
 def _safe_port(parsed):
+    if _has_empty_port(parsed):
+        return None, False
     try:
         port = parsed.port
     except ValueError:
@@ -208,7 +243,7 @@ def _redact_redirect_path(path):
 
 
 def redact_location(location, secret=""):
-    """脱敏重定向 Location：仅保留 scheme://host[:port] 与允许的极简静态首段。"""
+    """脱敏重定向 Location：仅保留合法 scheme://host[:port] 与允许的极简静态首段。"""
     if not isinstance(location, str) or not location.strip():
         return "(无 Location)"
     raw = location.strip()
@@ -220,10 +255,15 @@ def redact_location(location, secret=""):
     redacted_path = _redact_redirect_path(parsed.path)
     if parsed.hostname or parsed.netloc:
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
-            return "(无效 Location)"
+            return "<invalid-host>"
+        hostpart = (parsed.netloc or "").rsplit("@", 1)[-1]
+        if any(c in hostpart for c in ";%\\") or any(ord(c) <= 32 or ord(c) >= 127 for c in hostpart):
+            return "<invalid-host>"
+        if not _is_valid_host(parsed.hostname):
+            return "<invalid-host>"
         _, port_ok = _safe_port(parsed)
         if not port_ok:
-            return "(无效 Location)"
+            return "<invalid-host>"
         netloc = _format_netloc(parsed)
         sec = (secret or "").strip()
         if sec and sec in netloc:
@@ -504,6 +544,44 @@ class PushQueue:
             """, (reason, self.endpoint_id, external_uid)).rowcount)
 
 
+def _stat_or_none(path):
+    try:
+        return os.stat(path)
+    except FileNotFoundError:
+        return None
+
+
+def _read_header_bytes(path, size):
+    try:
+        with path.open("rb") as f:
+            return f.read(size)
+    except FileNotFoundError:
+        return None
+
+
+def _snapshot_signature(main_path, wal_path):
+    main_st = _stat_or_none(main_path)
+    if main_st is None:
+        return None
+    main_hdr = _read_header_bytes(main_path, 28)
+    if main_hdr is None:
+        return None
+    if len(main_hdr) < 28 or main_hdr[:16] != b"SQLite format 3\x00":
+        raise sqlite3.DatabaseError("队列文件头无效")
+    change_counter = main_hdr[24:28]
+    is_wal = main_hdr[18] == 2 or main_hdr[19] == 2
+    wal_st = _stat_or_none(wal_path)
+    wal_sig = None
+    if wal_st is not None:
+        wal_hdr = _read_header_bytes(wal_path, 24)
+        if wal_hdr is None:
+            return "changed"
+        wal_salt = wal_hdr[16:24] if len(wal_hdr) >= 24 else wal_hdr
+        wal_sig = (wal_st.st_ino, wal_st.st_size, wal_st.st_mtime_ns, wal_salt)
+    main_sig = (main_st.st_ino, main_st.st_size, main_st.st_mtime_ns, change_counter, is_wal)
+    return (main_sig, wal_sig)
+
+
 def _query_queue_counts(db_path, endpoint_id):
     uri = db_path.resolve().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True)) as db:
@@ -525,23 +603,38 @@ def _query_queue_counts(db_path, endpoint_id):
 def read_queue_status(archive_root, endpoint_id):
     """只读查看队列状态，不创建目录或辅助文件，不修改主库，不触发恢复或写入。"""
     path = Path(archive_root) / "push_state" / "queue.sqlite3"
-    if not path.exists():
+    wal_path = path.with_name(path.name + "-wal")
+    if _stat_or_none(path) is None:
         return {"exists": False, "pending": 0, "pending_review": 0, "halted": False}
-    with path.open("rb") as f:
-        header = f.read(20)
-    if len(header) < 20 or header[:16] != b"SQLite format 3\x00":
-        raise sqlite3.DatabaseError("队列文件头无效")
-    is_wal = header[18] == 2 or header[19] == 2
-    if not is_wal:
-        return _query_queue_counts(path, endpoint_id)
-    # WAL 库即使 mode=ro 也可能在原目录创建或写入 -wal/-shm；复制到临时目录做隔离只读快照。
-    with tempfile.TemporaryDirectory(prefix="office-asr-wal-ro-") as tmp:
-        snap = Path(tmp) / "queue.sqlite3"
-        shutil.copyfile(path, snap)
-        wal_src = path.with_name(path.name + "-wal")
-        if wal_src.exists():
-            shutil.copyfile(wal_src, snap.with_name("queue.sqlite3-wal"))
-        return _query_queue_counts(snap, endpoint_id)
+
+    for _ in range(_WAL_SNAPSHOT_ATTEMPTS):
+        before = _snapshot_signature(path, wal_path)
+        if before is None or before == "changed":
+            continue
+        is_wal = before[0][4]
+        if not is_wal:
+            result = _query_queue_counts(path, endpoint_id)
+            after = _snapshot_signature(path, wal_path)
+            if after != before:
+                continue
+            return result
+        # WAL 库即使 mode=ro 也可能在原目录创建或写入 -wal/-shm；复制到临时目录做隔离只读快照，
+        # 并在复制前后双校验主库与 WAL 签名，确保不会返回过期数据。
+        with tempfile.TemporaryDirectory(prefix="office-asr-wal-ro-") as tmp:
+            snap = Path(tmp) / "queue.sqlite3"
+            try:
+                shutil.copyfile(path, snap)
+                if before[1] is not None:
+                    shutil.copyfile(wal_path, snap.with_name("queue.sqlite3-wal"))
+            except FileNotFoundError:
+                continue
+            after = _snapshot_signature(path, wal_path)
+            if after != before:
+                continue
+            return _query_queue_counts(snap, endpoint_id)
+    raise sqlite3.OperationalError(
+        "队列只读快照在 %d 次重试后仍未取得一致视图" % _WAL_SNAPSHOT_ATTEMPTS
+    ) from None
 
 
 def probe_push(settings):
