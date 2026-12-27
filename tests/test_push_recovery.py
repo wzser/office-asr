@@ -35,7 +35,7 @@ def crash_writer(directory, phase):
     root = Path(directory)
     queue = push.PushQueue(root, POINT)
     append = push.append_ledger
-    enqueue = queue._enqueue
+    enqueue = queue._upsert_item_in_tx
 
     if phase == "ack":
         queue.archive(ledger_path(root), record_for("crashed", root))
@@ -65,12 +65,12 @@ def crash_writer(directory, phase):
         if phase == "after":
             os._exit(77)
 
-    def interrupt_transaction(db, payload):
-        enqueue(db, payload)
+    def interrupt_transaction(*args, **kwargs):
+        enqueue(*args, **kwargs)
         os._exit(77)
 
     with patch.object(push, "append_ledger", interrupt_write), \
-         patch.object(queue, "_enqueue", interrupt_transaction):
+         patch.object(queue, "_upsert_item_in_tx", interrupt_transaction):
         queue.archive(ledger_path(root), record_for("crashed", root))
 
 

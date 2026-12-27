@@ -23,6 +23,7 @@ SETTING_FLAGS = [
     ("push_timezone", str, "录制开始时间换算时区"),
     ("push_timeout_sec", float, "单次推送超时（秒）"),
     ("push_retry_sec", float, "推送失败重试间隔（秒）"),
+    ("backfill_interval_sec", float, "历史归档自动补推节流间隔（秒，默认 0.5）"),
     ("asr_timeout_sec", int, "单次转写超时（秒）"),
     ("host", str, "服务端监听地址"),
     ("port", int, "服务端监听端口"),
@@ -98,7 +99,7 @@ def cmd_run(args):
     if args.resume_push:
         if capture.pusher is None:
             raise SystemExit("恢复推送需要启用转写并配齐推送地址及凭证（接入点可由 URL 解析或显式配置）")
-        capture.pusher.queue.set_halted(False)
+        capture.pusher.queue.set_halted(False, clear_point=True)
     capture.run()
 
 
@@ -176,7 +177,7 @@ def _doctor_push(settings):
     import sqlite3
     from .push import (
         probe_push,
-        read_queue_status,
+        read_push_diagnostics,
         redact_endpoint_id,
         redact_push_url,
         resolve_push_config,
@@ -210,7 +211,7 @@ def _doctor_push(settings):
 
     ok = True
     try:
-        state = read_queue_status(settings.path("archive_root"), cfg.endpoint_id)
+        state = read_push_diagnostics(settings.path("archive_root"), cfg.endpoint_id, cfg.url)
     except (sqlite3.Error, OSError) as e:
         print("  ❌ 队列读取失败：%s" % type(e).__name__)
         ok = False
@@ -220,6 +221,21 @@ def _doctor_push(settings):
         else:
             print("  队列：pending=%d，pending_review=%d，halted=%s" % (
                 state["pending"], state["pending_review"], state["halted"]))
+            if state.get("unbound_pending", 0) > 0:
+                print("  ⚠️ 存在未绑定目标的历史存量：unbound_pending=%d" % state["unbound_pending"])
+            if state.get("failed", 0) > 0:
+                print("  ⚠️ 存在异常隔离分段：failed=%d（需排查原因后重入）" % state["failed"])
+            print("  历史补推：已送达 %d 段，待补推 %d 段（实时待推 %d 段），已扫描文件 %d 个" % (
+                state["backfill_acked"],
+                state["backfill_pending"],
+                state["realtime_pending"],
+                state["backfill_files"],
+            ))
+            print("  声纹样片：已上传 %d 个说话人 / 共 %d 段样片（待补传 %d 段）" % (
+                state["sample_speakers"],
+                state["sample_total"],
+                state["sample_backfill_pending"],
+            ))
             if state["halted"]:
                 print("  ⚠️ 队列处于 halted 状态，确认连通后可执行 `office-asr run --resume-push` 恢复")
 
@@ -244,7 +260,7 @@ def cmd_doctor(args):
             m = importlib.import_module(mod)
             print("  ✅ %-16s %s" % (mod, getattr(m, "__version__", "")))
         except Exception as e:
-            print("  ❌ %-16s %s" % (mod, e))
+            print("  ❌ %-16s %s（请检查 Python 环境依赖）" % (mod, type(e).__name__))
             ok = False
 
     from .transcribe import pick_compute_device
@@ -253,7 +269,7 @@ def cmd_doctor(args):
     print("\n运行环境：")
     print("  计算设备：%s" % pick_compute_device(settings.compute_device))
     ff = resolve_ffmpeg()
-    print("  ffmpeg：%s" % (ff or "❌ 未找到（pip install imageio-ffmpeg）"))
+    print("  ffmpeg：%s" % ("可用" if ff else "❌ 未安装（pip install imageio-ffmpeg）"))
     if not ff:
         ok = False
     try:
@@ -262,24 +278,42 @@ def cmd_doctor(args):
         print("  输入设备 %d 个：%s" % (
             len(devs), ", ".join("[%d] %s" % (d["index"], d["name"]) for d in devs) or "无"))
     except Exception as e:
-        print("  ❌ 无法枚举音频设备：%s" % e)
+        print("  ❌ 无法枚举音频设备：%s" % type(e).__name__)
         print("     Linux 上需要系统 portaudio：apt install portaudio19-dev 或 libportaudio2")
         ok = False
 
     cache = Path.home() / ".cache" / "modelscope"
     if cache.exists():
         size = sum(f.stat().st_size for f in cache.rglob("*") if f.is_file())
-        print("  模型缓存：%s（%.1f GB）" % (cache, size / 1e9))
+        print("  模型缓存：已缓存（%.1f GB）" % (size / 1e9))
     else:
         print("  模型缓存：未下载，首次运行会从 ModelScope 拉约 2GB")
 
-    u = urlparse(settings.endpoint)
-    host, port = u.hostname or "127.0.0.1", u.port or 8005
-    print("  转写端点：%s（%s）" % (
-        settings.endpoint, "端口已开" if port_open(host, port) else "未启动，run 会自动拉起"))
+    # N10：urlparse / hostname / port 读取共用统一 try/except ValueError（兼容 http://[::1 等畸形地址）
+    ep_invalid = False
+    try:
+        u = urlparse(settings.endpoint)
+        host = u.hostname or "127.0.0.1"
+        scheme = u.scheme if u.scheme in ("http", "https") else "http"
+        explicit_port = u.port
+        path_val = u.path or ""
+    except ValueError:
+        ep_invalid = True
+    if ep_invalid:
+        print("  转写端点：无效端点配置")
+        ok = False
+    else:
+        default_port = 443 if scheme == "https" else 80
+        port = explicit_port if explicit_port is not None else default_port
+        fmt_host = "[%s]" % host if (":" in host and not host.startswith("[")) else host
+        netloc = "%s:%d" % (fmt_host, explicit_port) if explicit_port is not None else fmt_host
+        suffix = "/transcribe" if path_val.rstrip("/").endswith("/transcribe") else ""
+        safe_ep = "%s://%s%s" % (scheme, netloc, suffix)
+        print("  转写端点：%s（%s）" % (
+            safe_ep, "端口已开" if port_open(host, port) else "未启动，run 会自动拉起"))
     if settings.bank_path:
         p = Path(settings.bank_path).expanduser()
-        print("  声纹库：%s（%s）" % (p, "存在" if p.exists() else "尚未创建"))
+        print("  声纹库：已配置（%s）" % ("存在" if p.exists() else "尚未创建"))
     else:
         print("  声纹库：已关闭")
 

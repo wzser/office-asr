@@ -155,9 +155,11 @@ office-asr run MCP01 --endpoint http://192.168.1.10:8005/transcribe
 
 默认仅本机归档。需要送稿时，只需在录音端设置 `push_url` 和 `push_token`（或 `OFFICE_ASR_PUSH_URL` 和 `OFFICE_ASR_PUSH_TOKEN`）两项即可；当 `push_url` 符合 `.../local-audio-archive/push/<id>`（支持任意子路径前缀，如 `/um11/local-audio-archive/push/<id>`）时，程序会自动解析 `endpoint_id`。`endpoint_id` 须为 1～128 位，以字母或数字开头，仅允许 `[A-Za-z0-9._-]` 且不含 `..`。仍兼容显式提供合法 `push_endpoint_id`（`OFFICE_ASR_PUSH_ENDPOINT_ID`）的三项配置；标准路径下若显式值与 URL 末尾不一致或标准前缀缺少末段 `<id>`，启动会直接报错中止。非标准自定义路由（如本地测试的 `/push`）仅在显式提供合规 `push_endpoint_id` 时保留兼容，不作末尾段比对。URL 拒绝 userinfo（用户名/密码）、显式空端口与无效端口（须为 `1..65535`）、查询串、锚点、路径穿越 `..`、百分号编码、非 ASCII、空白、控制字符、反斜杠或 `<`/`>`；外层空白在解析、探测与实发前统一规范化。`push_token` 仅通过私有配置文件或环境变量提供（不暴露命令行参数）；`push_url` 同时支持私有配置文件、环境变量与 `--push-url` 参数。`office-asr config` 会遮盖凭证并脱敏 URL。配置不全或启用 `--no-transcribe` 时不会发稿。
 
-每段有效转写落盘后按原序异步送出。单句短答保留，空转写与原有短杂音过滤不变。断网或接收端重启期间录音继续，重启同一归档目录和接入点后续送未确认项。请将 `push_state/` 与台账放在同一持久卷上，勿单独删除或替换队列。手动 `run --file` 复用相同配置。同一归档目录和接入点再次回放相同文件、相同切片时沿用原号，不自动扫描旧稿。
+每段有效转写落盘后按原序异步送出。启用推送并启动后，后台会自动按日期升序低优扫描历史 `archive_data/YYYY-MM-DD/transcripts.jsonl`（跳过 `push_state` 等非日期目录与损坏行），兼容旧格式缺失 `segment_id` / `endpoint_id` / 时区偏移的历史记录（按 `TZ` 或 `push_timezone` 默认 `Asia/Shanghai` 规范化，并以稳定 SHA-256 生成确定性 32 位 hex `segment_id`）。实时新录分段（`priority=0`）严格优先于历史补推（`priority=1`），历史补推默认温和节流（`backfill_interval_sec=0.5` 秒，约 2 req/s），遇 `429`（尊重 `Retry-After`）/ `502` / `503` 自动指数退避且不暂停队列、不丢段。单句短答保留，空转写与原有短杂音过滤不变。断网或接收端重启期间录音继续，重启同一归档目录和接入点后续送未确认项并断点续推。请将 `push_state/` 与台账放在同一持久卷上，勿单独删除或替换队列。
 
-接收端须逐段返回匹配的接入点、原编号以及明确的首次写入或同内容重复结果。仅返回 `inserted` 的旧接口不会推进游标。遇到 HTTP `409`（同号异稿冲突）会输出 `ERROR` 日志并保留队首不推进游标，需人工排查；遇到 `301/302/303/307/308` 重定向会输出脱敏 `Location`（仅保留 `scheme://host[:port]` 与极简静态首段）并提示反向代理为 `POST .../local-audio-archive/push/*` 放行并透传 `Authorization`。配置完成后可运行 `office-asr doctor` 只读查看队列状态（WAL 模式下使用临时目录快照，不改动原 `push_state/`）并执行零副作用探针（`POST {}`；**400 判定基于接收端先鉴权再拒绝空正文的契约约定**，HTTP 状态码本身不证明服务端内部顺序）。详见[报文与重试规则](docs/device-push.md)和[双容器隔离回放计划](docs/isolated-replay.md)。
+推送仍复用唯一入口 `POST .../local-audio-archive/push/<id>`（接收端回执须回显 `endpoint_id`、`external_uid`、`inserted`，可选返回 `cursor`、`samples_stored`、`speaker_sample_counts`），并会为尚不满 3 段代表样片的说话人自动随附最多 1 段纯人声 Ogg Opus 样片（单说话人仅在真实 Ogg Opus 时长 `1.5s..15s` 且 `<= 192 KiB`、无其他说话人或无归属语音时直读零转码；多说话人分段严格扣除所有异说话人时间区间并集后用 `ffmpeg` 裁剪为单声道 `24k` Ogg Opus，并复核真实时长；缺失或 `ffmpeg` 不可用时优雅降级，不阻塞文字稿推送）。根据服务端 `200` 回执中的 `speaker_sample_counts`（值域 `0..3`）与请求前有效计数双向校准，满 3 段即停传，服务端清库重来时按单说话人隔离自动补齐；整包按实际 UTF-8 JSON 字节严格 `< 4 MiB`，遇 `413` / 不兼容 `400` 同段降级纯文字重试一次。
+
+接收端须逐段返回匹配的接入点、原编号以及明确的首次写入或同内容重复结果。仅返回 `inserted` 的旧接口不会推进游标。遇到 HTTP `409`（同号异稿冲突）会输出 `ERROR` 日志并保留队首不推进游标，需人工排查；遇到 `301/302/303/307/308` 重定向会输出脱敏 `Location`（仅保留 `scheme://host[:port]` 与极简静态首段）并提示反向代理为 `POST .../local-audio-archive/push/*` 放行并透传 `Authorization`。配置完成后可运行 `office-asr doctor` 只读查看队列、历史补推与声纹样片摘要（WAL 模式下使用临时目录快照，不改动原 `push_state/`）并执行零副作用探针（`POST {}`；**400 判定基于接收端先鉴权再拒绝空正文的契约约定**，HTTP 状态码本身不证明服务端内部顺序）。详见[报文与重试规则](docs/device-push.md)和[双容器隔离回放计划](docs/isolated-replay.md)。
 
 ## 归档长什么样
 
@@ -226,9 +228,10 @@ archive_data/
 | `normalize` | `true` | 写入前开启中英补空格 + 术语表规整（加 `--no-normalize` 关闭） |
 | `terms_file` | `office_asr_terms.txt` | 术语规整表路径（每行 `原词 => 目标词`，仓库已自带通用缩写表） |
 | `opus_bitrate` | `24k` | 归档音频码率，清晰人声兼顾极小体积 |
-| `push_url` / `push_token` / `push_endpoint_id` | 空 | 落盘后把有效文字稿推到录音库接入点；配置 `push_url` + `push_token` 两项即可（自动从标准路径解析 `endpoint_id`），兼容显式填写合法 `push_endpoint_id`（标准路径须与末尾一致，非标准旧自定义路由须显式提供）。推送不含音频和本地路径 |
+| `push_url` / `push_token` / `push_endpoint_id` | 空 | 落盘后把有效文字稿（及缺额说话人最多 3 段纯人声 Ogg Opus 样片）推到录音库接入点；配置 `push_url` + `push_token` 两项即可（自动从标准路径解析 `endpoint_id`），兼容显式填写合法 `push_endpoint_id`。推送不含本地路径 |
 | `push_timezone` | `Asia/Shanghai` | 把录制开始/结束时间换成带时区的毫秒时间戳 |
 | `push_timeout_sec` / `push_retry_sec` | `5.0` / `2.0` | 单次推送超时与失败重试间隔。断网时录音落盘不停，恢复后按原编号顺序补推 |
+| `backfill_interval_sec` | `0.5` | 历史归档自动补推温和节流间隔（秒，约 2 req/s；可通过 `OFFICE_ASR_BACKFILL_INTERVAL_SEC` 或 `--backfill-interval-sec` 调整，实时新语音不受其阻塞） |
 
 如果你改了配置文件，随时跑 `office-asr config` 核对最终生效值和来源。
 

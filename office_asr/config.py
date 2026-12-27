@@ -43,11 +43,11 @@ class Settings:
     min_speech_sec: float = 1.5    # 短于这么久的杂音直接丢弃
     max_segment_sec: float = 600.0  # 单段最长时长，到点强制切片
     # ---- 归档
-    archive_root: str = "archive_data"
+    archive_root: str = field(default="archive_data", repr=False)
     room_id: str = "office"
     opus_bitrate: str = "24k"
     # ---- 转写
-    endpoint: str = "http://127.0.0.1:8005/transcribe"
+    endpoint: str = field(default="http://127.0.0.1:8005/transcribe", repr=False)
     asr_timeout_sec: int = 600
     transcribe: bool = True        # False = 只归档音频，不请求转写
     # ---- 落盘后推送（默认关闭，配齐地址、凭证和接入点后才发送）
@@ -57,12 +57,13 @@ class Settings:
     push_timezone: str = "Asia/Shanghai"  # 录制开始时间换算时区
     push_timeout_sec: float = 5.0  # 单次推送超时（秒）
     push_retry_sec: float = 2.0    # 失败后重试间隔（秒）
+    backfill_interval_sec: float = 0.5  # 历史归档自动补推温和节流间隔（秒，约 2 req/s）
     # ---- 服务端
     host: str = "127.0.0.1"
     port: int = 8005
     compute_device: str = ""       # cpu / mps / cuda；留空自动判断
     # ---- 声纹库
-    bank_path: str = "speaker_bank.json"   # 留空则关闭跨片段 ID
+    bank_path: str = field(default="speaker_bank.json", repr=False)   # 留空则关闭跨片段 ID
     bank_match_thr: float = 0.60
     bank_max_speakers: int = 60
     bank_max_weight: float = 300.0
@@ -73,12 +74,12 @@ class Settings:
     diar_max_spks: int = 15
     # ---- 热词与文本规整
     hotwords: str = ""             # 空格分隔的热词（公司名、产品名、术语）
-    hotwords_file: str = ""        # 热词文件：每行一个热词（# 之后是注释）
+    hotwords_file: str = field(default="", repr=False)        # 热词文件：每行一个热词（# 之后是注释）
     normalize: bool = True         # 写入前做文本规整（中英补空格 + 术语表）
-    terms_file: str = "office_asr_terms.txt"   # 术语规整表：每行 “原词 => 目标词”
+    terms_file: str = field(default="office_asr_terms.txt", repr=False)   # 术语规整表：每行 “原词 => 目标词”
     # ---- 日志
     log_level: str = "INFO"
-    log_file: str = ""
+    log_file: str = field(default="", repr=False)
 
     def path(self, name):
         return Path(getattr(self, name)).expanduser()

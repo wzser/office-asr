@@ -40,7 +40,7 @@ FIXTURE = json.loads(
 
 
 class IsolatedReceiver:
-    def __init__(self, token):
+    def __init__(self, token, port=0):
         self.token = token
         self.records = []
         self.attempts = []
@@ -104,7 +104,10 @@ class IsolatedReceiver:
                 self.end_headers()
                 self.wfile.write(data)
 
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        class _ReusableServer(ThreadingHTTPServer):
+            allow_reuse_address = True
+
+        self.httpd = _ReusableServer(("127.0.0.1", port), Handler)
         self.thread = threading.Thread(target=self.httpd.serve_forever, args=(0.02,), daemon=True)
         self.thread.start()
 
@@ -255,6 +258,7 @@ class PushContractTest(unittest.TestCase):
         second = self.stamped("valid_dialogue")
         pusher.enqueue_record(first)
         pusher.enqueue_record(second)
+        old_port = receiver.httpd.server_address[1]
         receiver.close()
         self.assertFalse(pusher.pump_once())
         queue = PushQueue(self.root, FIXTURE["endpoint_a"])
@@ -263,7 +267,7 @@ class PushContractTest(unittest.TestCase):
             [item["external_uid"] for item in queue.pending_in_order()],
             [first["segment_id"], second["segment_id"]],
         )
-        restored = IsolatedReceiver(FIXTURE["token"])
+        restored = IsolatedReceiver(FIXTURE["token"], port=old_port)
         self.addCleanup(restored.close)
         self.settings.push_url = restored.url
         pusher = Pusher(self.settings)
@@ -397,6 +401,12 @@ class PushContractTest(unittest.TestCase):
             with self.subTest(body=body):
                 self.assertFalse(pusher.pump_once())
                 self.assertEqual(pusher.queue.cursor_seq, 0)
+                # L3：畸形回执触发单条持久化退避（不污染全局退避）；状态仍为 pending 且仍在队首
+                self.assertEqual(pusher.queue.item(uid)["status"], "pending")
+                self.assertEqual(pusher._endpoint_backoff_until, 0.0)
+                with pusher.queue._db(write=True) as db:
+                    db.execute("UPDATE items SET next_retry_at=0 WHERE external_uid=?", (uid,))
+                    db.execute("DELETE FROM receipt_failures WHERE external_uid=?", (uid,))
                 self.assertEqual(pusher.queue.next_sendable()["external_uid"], uid)
 
     def test_review_gap_survives_restart_and_later_ack(self):
@@ -470,11 +480,17 @@ class PushContractTest(unittest.TestCase):
         replies = ((200, b""), (200, b"not-json"), (200, ambiguous), (204, b""), (307, {}), (503, {}))
         for code, body in replies:
             with self.subTest(code=code, body=body):
+                pusher._endpoint_backoff_until = 0.0
+                with pusher.queue._db(write=True) as db:
+                    db.execute("UPDATE items SET next_retry_at=0")
                 receiver.status_code, receiver.response_body = code, body
                 self.assertFalse(pusher.pump_once())
                 self.assertEqual(Pusher(self.settings).queue.cursor_seq, 0)
         self.assertEqual(receiver.attempts, [build_payload(record)] * len(replies))
         self.assertEqual(receiver.records, [])
+        pusher._endpoint_backoff_until = 0.0
+        with pusher.queue._db(write=True) as db:
+            db.execute("UPDATE items SET next_retry_at=0")
         receiver.status_code, receiver.response_body = 200, None
         self.assertTrue(pusher.pump_once())
         self.assertEqual(receiver.records, [build_payload(record)])
@@ -506,15 +522,16 @@ class PushContractTest(unittest.TestCase):
         waiting, release = threading.Event(), threading.Event()
         attempts = []
 
-        def slow_receiver(url, *, json, headers, timeout, allow_redirects):
+        def slow_receiver(url, *, data=None, json=None, headers, timeout, allow_redirects, **kwargs):
             self.assertFalse(allow_redirects)
             self.assertEqual(headers["Authorization"], "Bearer " + FIXTURE["token"])
-            attempts.append(json["external_uid"])
+            body = json if json is not None else __import__("json").loads(data.decode("utf-8"))
+            attempts.append(body["external_uid"])
             waiting.set()
             self.assertTrue(release.wait(3))
             reply = Mock(status_code=200)
-            reply.json.return_value = dict(inserted=1, endpoint_id=json["endpoint_id"],
-                                           external_uid=json["external_uid"])
+            reply.json.return_value = dict(inserted=1, endpoint_id=body["endpoint_id"],
+                                           external_uid=body["external_uid"])
             return reply
 
         def archive(name):
@@ -1008,7 +1025,9 @@ class PushContractTest(unittest.TestCase):
         bad_host_receiver = self.start_receiver()
         bad_host_receiver.status_code = 302
         bad_host_url = bad_host_receiver.url.replace("/push", "/um11/local-audio-archive/push/" + ep)
-        self.settings.push_url = bad_host_url
+        bad_settings = Settings(**{**vars(self.settings), "push_url": bad_host_url})
+        bad_pusher = Pusher(bad_settings)
+        bad_pusher.enqueue_record(record)
         for bad_loc in (
             "https://example.invalid;jsessionid=TEMP123/login",
             "https://host%3Fticket%3DTEMP123/login",
@@ -1017,14 +1036,14 @@ class PushContractTest(unittest.TestCase):
             bad_host_receiver.response_headers = {"Location": bad_loc}
             with self.subTest(bad_loc=bad_loc), \
                  self.assertLogs("office_asr.push", level="WARNING") as logs:
-                self.assertFalse(pusher.pump_once())
+                self.assertFalse(bad_pusher.pump_once())
             joined = "\n".join(logs.output)
             self.assertIn("<invalid-host>", joined)
             self.assertNotIn("TEMP123", joined)
             self.assertNotIn("jsessionid", joined)
             self.assertNotIn("ticket", joined)
             self.assertNotIn("secret", joined)
-            bad_probe = probe_push(self.settings)
+            bad_probe = probe_push(bad_settings)
             self.assertFalse(bad_probe["ok"])
             self.assertIn("<invalid-host>", bad_probe["summary"])
             self.assertNotIn("TEMP123", bad_probe["summary"])
@@ -1060,14 +1079,17 @@ class PushContractTest(unittest.TestCase):
         receiver = self.start_receiver()
         receiver.status_code = 302
         receiver.response_headers = {"Location": "http://127.0.0.1:SYNTHETIC/login?next=HIDDEN"}
-        self.settings.push_url = receiver.url.replace("/push", "/um11/local-audio-archive/push/" + ep)
+        syn_url = receiver.url.replace("/push", "/um11/local-audio-archive/push/" + ep)
+        syn_settings = Settings(**{**vars(self.settings), "push_url": syn_url})
+        syn_pusher = Pusher(syn_settings)
+        syn_pusher.enqueue_record(record)
         with self.assertLogs("office_asr.push", level="WARNING") as logs:
-            self.assertFalse(pusher.pump_once())
+            self.assertFalse(syn_pusher.pump_once())
         joined = "\n".join(logs.output)
         self.assertNotIn("SYNTHETIC", joined)
         self.assertNotIn("HIDDEN", joined)
-        self.assertEqual(pusher.queue.cursor_seq, 0)
-        bad_probe = probe_push(self.settings)
+        self.assertEqual(syn_pusher.queue.cursor_seq, 0)
+        bad_probe = probe_push(syn_settings)
         self.assertFalse(bad_probe["ok"])
         self.assertNotIn("SYNTHETIC", bad_probe["summary"])
         self.assertNotIn("HIDDEN", bad_probe["summary"])
@@ -1081,6 +1103,10 @@ class PushContractTest(unittest.TestCase):
             (["bad", record["full_text"]], "type=list"),
             (None, "type=NoneType"),
         ):
+            pusher._endpoint_backoff_until = 0.0
+            with pusher.queue._db(write=True) as db:
+                db.execute("UPDATE items SET next_retry_at=0")
+                db.execute("DELETE FROM receipt_failures")
             reply = Mock(status_code=200, headers={})
             reply.json.return_value = body
             with self.subTest(receipt=body), \
@@ -1093,6 +1119,9 @@ class PushContractTest(unittest.TestCase):
             self.assertNotIn(record["full_text"], joined)
 
         # 409 同号异稿冲突：ERROR 日志，保留队首不推进游标
+        pusher._endpoint_backoff_until = 0.0
+        with pusher.queue._db(write=True) as db:
+            db.execute("UPDATE items SET next_retry_at=0")
         reply_409 = Mock(status_code=409, headers={})
         with patch("requests.Session.post", return_value=reply_409), \
              self.assertLogs("office_asr.push", level="ERROR") as logs:
@@ -1174,7 +1203,7 @@ class PushContractTest(unittest.TestCase):
         self.assertFalse((self.root / "push_state").exists())
 
         # 写入合成队列状态并切换为 WAL 模式关闭，验证只读检测不创建 -wal/-shm 且不改主库字节和 mtime
-        q = PushQueue(self.root, ep)
+        q = PushQueue(self.root, ep, push_url=configured.push_url)
         r1 = self.stamped("valid_short_answer", endpoint_id=ep)
         r2 = self.stamped("valid_dialogue", endpoint_id=ep)
         q.enqueue(build_payload(r1))
@@ -1431,7 +1460,11 @@ class PushContractTest(unittest.TestCase):
                 w = sqlite3.connect(sw_db)
                 try:
                     w.execute("PRAGMA journal_mode=WAL")
-                    w.execute("INSERT INTO items VALUES (?,3,'u3','{}','fp3','pending','')", (ep,))
+                    w.execute(
+                        "INSERT INTO items(endpoint_id,seq,external_uid,payload,fingerprint,status,reason) "
+                        "VALUES (?,3,'u3','{}','fp3','pending','')",
+                        (ep,),
+                    )
                     w.execute("UPDATE points SET halted=1 WHERE endpoint_id=?", (ep,))
                     w.commit()
                 finally:
