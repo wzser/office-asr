@@ -2,6 +2,12 @@
 archive_data/
 push_state/
 speaker_bank.json
+*.feedback
+*.feedback.lock
+*.isolated-*
+speaker_bank.json.lock
+.pytest_cache/
+.ruff_cache/
 office_asr.json
 *.wav
 *.opus

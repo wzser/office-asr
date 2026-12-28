@@ -110,3 +110,22 @@ Authorization: Bearer <仅作占位>
   - **补样片与候选递补**：文字稿已针对当前 `(push_url_key, endpoint_id)` 在 `items` 中标记 `acked` 但说话人样片仍 `< 3` 时，流式扫描挑选与 ACK 原稿指纹一致且携带可信原始说话人区间的代表分段写入 `sample_backfill` / `sample_backfill_speakers`；`pending_review` 与 `samples_stored=0` 无进展绝不误记 `confirmed`，候选不可用自动递补下一可用候选，终态清空正文与本地路径。
 
 **给 055 D1 的本地接口**　`PushQueue(archive_root, endpoint_id, push_url=...)` 按 `(push_url_key, endpoint_id)` 定位（省略 `push_url` 时，`enqueue` / `archive` / `item` / `pending_in_order` / `pending_count` / `next_sendable` / `claim_next_sendable` / `ack` / `mark_pending_review` / `mark_failed` 在各自事务内共用唯一目标解析器：仅 1 个已绑定非空目标时直绑该目标，存在多目标时一律抛 `ValueError` 拒绝歧义）；`set_send_after_ms(B)` 对后续实时入队按开始毫秒筛选，`set_targets([{"name": ..., "url": ...}])` 仅保存白名单字段 `name`/`url`。D1 应在同一队列调用 `claim_next_sendable()` 领取排他租约，随后由原持有者在租期内调用 `commit_ack_atomic(url_key, uid, lease_version=...)` / `verify_item_lease(...)` / `mark_pending_review(uid, reason, url_key=..., lease_version=...)`（有版本调用一律在取得 `BEGIN IMMEDIATE` 写锁后采样 `now`，强制同时核验 `status='pending'`、持有者 `lease_owner`、版本号 `lease_version` 与 `lease_until > now`，发前验租同步条件续租）；无版本兼容 `ack(uid, url_key=...)` / `mark_pending_review(uid, reason, url_key=...)` 仅允许操作无活跃租约的未领项（`ack` 亦支持复核 `pending_review`），连续进度读取 `cursor_seq`。
+
+## UM-REQ-088 公域声纹反馈
+
+沿用已鉴权的分段 POST。以下控制字段只在实发时添加，单独校验，不进队列正文、区间摘要、幂等冲突比较或服务端分段元数据。接收端仍按录制时间归档正文和试听样片，按接入点当前的有效归属反馈公域映射。连续发言由接收端根据原句实时组织。设备不发人员资料、向量、质量诊断、流上下文或声纹库代际。
+
+- 实时录制分段（`priority == 0`）在识别服务确认当前代际后附带 `"speaker_sync":{"v":1}`。已有当前有效整表时附带 `"speaker_sync":{"v":1,"known_revision":"12"}`。不单独发起同步请求。历史补传、样片递补和文件回放均不请求或消费分组。正文和既有样片优先，控制字段装不进 4 MiB 时略去。
+- 成功或归属待核回执可另含下述三种 `speaker_sync` 对象之一，点号和段号匹配、原有主回执校验及队列事务完成后才允许处理。重复送达的 `inserted:0` 同样有效。未知版本、结构异常、点号不符或回执缺失均不改变已存整表，也不阻塞合法主回执。
+
+```json
+[
+  {"v":1,"endpoint_id":"demo","revision":"12","enabled":true,"unchanged":false,"groups":{"spk_1":"a","spk_2":"a","guest":"b"}},
+  {"v":1,"endpoint_id":"demo","revision":"12","enabled":true,"unchanged":true},
+  {"v":1,"endpoint_id":"demo","revision":"13","enabled":false,"unchanged":false,"groups":{}}
+]
+```
+
+- `revision` 是非负十进制整数字符串，按数值比较，低于本地版本的回执作废。全量回执最多 2000 项，含单号认领，整表原子替换即可撤销旧关联。未变化回执仅在请求和本地整表版本都相符时沿用缓存。快照丢失后下次省略版本号。停用反馈的回执清空所有组并保留修订水位。
+- 只有本次请求带控制字段且收到 HTTP 400 才去掉它，保持原段号、正文和样片重试一次。相符回执后约 600 秒不再尝试，重启或冷却结束后随下一实时段恢复探测。第二次仍为 400 就记录真实拒收。鉴权暂停、限流、同号异稿和无此字段的样片降级规则保持原样。
+- 采集端与识别服务须共享同一目录。详见[设备升级与回退](speaker-upgrade.md)。

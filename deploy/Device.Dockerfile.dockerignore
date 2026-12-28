@@ -1,0 +1,6 @@
+**
+!office_asr/
+office_asr/**
+!office_asr/*.py
+!pyproject.toml
+!LICENSE

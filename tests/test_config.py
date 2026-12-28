@@ -10,7 +10,7 @@ from office_asr import __version__, cli, config
 
 class ConfigTest(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(__version__, "0.2.0")
+        self.assertEqual(__version__, "0.3.0")
         path = Path(__file__).resolve().parents[1] / "pyproject.toml"
         self.assertIn('version = "%s"' % __version__, path.read_text(encoding="utf-8").splitlines())
 

@@ -22,7 +22,6 @@
 
 可用环境变量覆盖：OFFICE_ASR_DIAR_DIST_THR / OFFICE_ASR_DIAR_MERGE_COS / OFFICE_ASR_DIAR_MIN_SIZE / OFFICE_ASR_DIAR_MAX_SPKS
 """
-import os
 
 import numpy as np
 
@@ -33,14 +32,16 @@ class ThresholdCluster:
     与 FunASR 默认谱聚类的区别：
     - 不再用特征值间隙猜人数，改用固定的余弦距离阈值决定何时停止合并；
     - 嵌入数 < 20 时照常聚类（默认实现会直接放弃）；
-    - 显式约束人数上限，并吸收只有一两个窗口的碎簇。
+    - 明显不同的短插话保留，窗口不稳定的簇不能参与学习。
     """
 
-    def __init__(self, dist_thr=0.65, merge_cos=0.80, min_size=3, max_num_spks=15):
+    def __init__(self, dist_thr=0.65, merge_cos=0.80, min_size=3, max_num_spks=15, evidence=None):
         self.dist_thr = float(dist_thr)
         self.merge_cos = float(merge_cos)
         self.min_size = int(min_size)
         self.max_num_spks = int(max_num_spks)
+        self.evidence = evidence
+        self.unstable = set()
 
     def __call__(self, X, oracle_num=None, **params):
         from sklearn.cluster import AgglomerativeClustering
@@ -50,9 +51,13 @@ class ThresholdCluster:
             X = X.detach().cpu().numpy()
         X = np.asarray(X, dtype=np.float64)
         n = X.shape[0]
+        self.unstable = set()
         if n == 0:
             return np.zeros(0, dtype=int)
         Xn = X / (np.linalg.norm(X, axis=1, keepdims=True) + 1e-9)
+        if n == 1:
+            self.unstable.add(0)
+            return np.zeros(1, dtype=int)
 
         def fit(**kw):
             try:
@@ -63,14 +68,28 @@ class ThresholdCluster:
         if oracle_num is not None and int(oracle_num) >= 1:
             k = min(int(oracle_num), n)
             labels = fit(n_clusters=k, linkage="average").fit_predict(Xn)
-        elif n < 3:
-            return np.zeros(n, dtype=int)
         else:
-            labels = fit(n_clusters=None, linkage="average",
-                         distance_threshold=self.dist_thr).fit_predict(Xn)
+            labels = fit(
+                n_clusters=None, linkage="average", distance_threshold=self.dist_thr
+            ).fit_predict(Xn)
 
+        original = labels.copy()
         labels = self._absorb_small(Xn, labels)
         labels = self._merge_centers(Xn, labels)
+        # FunASR correct_labels reindexes by first appearance.
+        for k, label in enumerate(dict.fromkeys(labels.tolist())):
+            members = Xn[labels == label]
+            mean = members.mean(axis=0)
+            scores = members @ mean / max(np.linalg.norm(mean), 1e-9)
+            # A boundary absorbed for sentence attribution must not train a
+            # voiceprint with a mixture of the two original cluster centers.
+            if (
+                len(members) < 2
+                or scores.min() < 0.50
+                or scores.mean() < 0.70
+                or len(set(original[labels == label])) > 1
+            ):
+                self.unstable.add(k)
         return labels
 
     @staticmethod
@@ -79,33 +98,47 @@ class ThresholdCluster:
         return ids, np.stack([Xn[labels == i].mean(0) for i in ids])
 
     def _absorb_small(self, Xn, labels):
-        """把只有一两个窗口的碎簇并进最像的那个簇。"""
+        """短插话不能只因窗口少而被最近的大簇吞掉。"""
         labels = labels.copy()
-        while True:
-            ids, centers = self._centers(Xn, labels)
-            if len(ids) < 2:
-                return labels
-            sizes = [int((labels == i).sum()) for i in ids]
-            small = [k for k, s in enumerate(sizes) if s < self.min_size]
-            if not small:
-                return labels
-            k = min(small, key=lambda k: sizes[k])
-            cn = centers / (np.linalg.norm(centers, axis=1, keepdims=True) + 1e-9)
-            sim = cn[k] @ cn.T
-            sim[k] = -2
-            labels[labels == ids[k]] = ids[int(np.argmax(sim))]
-            labels = self._renumber(labels)
+        ids, centers = self._centers(Xn, labels)
+        sizes = np.array([int((labels == i).sum()) for i in ids])
+        anchors = np.flatnonzero(sizes >= self.min_size)
+        if not len(anchors) or len(anchors) == len(ids):
+            return labels
+        cn = centers / (np.linalg.norm(centers, axis=1, keepdims=True) + 1e-9)
+        # Compare with the original neighbours only. A chain of small clusters
+        # cannot become a bridge between two speakers.
+        initial = labels.copy()
+        matches, weak = self.evidence(cn) if self.evidence else ({}, set())
+        for k in np.flatnonzero(sizes < self.min_size):
+            sim = cn[anchors] @ cn[k]
+            top = np.argmax(sim)
+            target = ids[anchors[top]]
+            if k in matches and matches[k] != matches.get(anchors[top]):
+                continue
+            second = np.max(np.delete(sim, top), initial=-1.0)
+            pos = np.flatnonzero(initial == ids[k])
+            adjacent = np.clip(np.r_[pos - 1, pos + 1], 0, len(labels) - 1)
+            threshold = 0.40 if sizes[k] == 1 else 0.50
+            if k in weak and len(anchors) == 1:
+                threshold = 0.32
+            if target in initial[adjacent] and sim[top] >= threshold and sim[top] - second >= 0.075:
+                labels[pos] = target
+        return self._renumber(labels)
 
     def _merge_centers(self, Xn, labels):
-        """合并质心过于接近的簇；超过人数上限时强制合并最近的一对。"""
+        """人员较多时仍要求直接的声学证据，人数上限为软约束。"""
         labels = labels.copy()
         while True:
             ids, centers = self._centers(Xn, labels)
             if len(ids) < 2:
                 return labels
             cn = centers / (np.linalg.norm(centers, axis=1, keepdims=True) + 1e-9)
-            sim = np.triu(cn @ cn.T, 1)
-            thr = -2.0 if len(ids) > self.max_num_spks else self.merge_cos
+            sim = cn @ cn.T
+            np.fill_diagonal(sim, -np.inf)
+            thr = (
+                max(0.72, self.merge_cos - 0.05) if len(ids) > self.max_num_spks else self.merge_cos
+            )
             r, c = np.unravel_index(np.argmax(sim), sim.shape)
             if sim[r, c] < thr:
                 return labels

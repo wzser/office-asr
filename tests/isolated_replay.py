@@ -31,7 +31,7 @@ class FixtureTranscriber:
     def __init__(self, settings):
         self.bank = None
 
-    def transcribe(self, path):
+    def transcribe(self, path, context=None):
         with wave.open(str(path), "rb") as wav:
             samples = np.frombuffer(wav.readframes(wav.getnframes()), dtype="<i2")
         marker = int(samples.max()) // 1024

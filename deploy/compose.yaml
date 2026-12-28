@@ -1,0 +1,62 @@
+# Both processes use the same locally built immutable image and shared bank directory.
+x-image: &image
+  image: ${DEVICE_IMAGE:?set the reviewed local image}
+  pull_policy: never
+  restart: unless-stopped
+x-env: &env
+  TZ: ${DEVICE_TZ:-Asia/Shanghai}
+  HOME: /cache
+  XDG_CACHE_HOME: /cache
+  TORCH_HOME: /cache/torch
+  OFFICE_ASR_BANK_PATH: /data/speaker_bank.json
+services:
+  asr-server:
+    <<: *image
+    command: ["serve", "--host", "0.0.0.0", "--port", "8005"]
+    stop_grace_period: 120s
+    mem_limit: 5g
+    cpus: 4.0
+    volumes:
+      - ${DEVICE_DATA:?}:/data
+      - ${DEVICE_CACHE:?}:/cache
+    environment:
+      <<: *env
+      MODELSCOPE_CACHE: /cache/modelscope
+      HF_HOME: /cache/huggingface
+      OMP_NUM_THREADS: "4"
+      MKL_NUM_THREADS: "4"
+      OPENBLAS_NUM_THREADS: "4"
+      OFFICE_ASR_COMPUTE_DEVICE: cpu
+      OFFICE_ASR_BANK_MAX_SPEAKERS: "64"
+      OFFICE_ASR_BANK_LEGACY_SHA256: ${LEGACY_SHA256:?set verified legacy digest or none for v2 or new installation}
+      OFFICE_ASR_TERMS_FILE: /data/office_asr_terms.txt
+      OFFICE_ASR_HOTWORDS_FILE: /data/office_asr_hotwords.txt
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8005/speakers',timeout=3).close()"]
+      interval: 10s
+      timeout: 5s
+      retries: 40
+      start_period: 300s
+  asr-capture:
+    <<: *image
+    depends_on:
+      asr-server:
+        condition: service_healthy
+    command: ["run", "${MIC:?}", "--no-auto-server"]
+    stop_grace_period: 660s
+    mem_limit: 1g
+    cpus: 2.0
+    group_add: ["${AUDIO_GID:-29}"]
+    device_cgroup_rules: ["c 116:* rwm"]
+    volumes:
+      - /dev/snd:/dev/snd
+      - ${DEVICE_DATA:?}:/data
+      - ${DEVICE_CACHE:?}:/cache
+    env_file: ["${PUSH_ENV:?}"]
+    environment:
+      <<: *env
+      OMP_NUM_THREADS: "2"
+      OFFICE_ASR_ROOM_ID: ${ROOM_ID:?}
+      OFFICE_ASR_ENDPOINT: http://asr-server:8005/transcribe
+      OFFICE_ASR_ARCHIVE_ROOT: /data/archive_data
+      OFFICE_ASR_LOG_FILE: /data/capture.log

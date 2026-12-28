@@ -164,7 +164,7 @@ def cmd_config(args):
     print("%-20s %-30s %s" % ("配置项", "当前值", "来源"))
     for f in fields(Settings):
         value = getattr(settings, f.name)
-        if f.name == "push_token" and value:
+        if f.name in ("push_token", "bank_legacy_sha256") and value:
             value = "***"
         elif f.name == "push_url" and value:
             value = redact_push_url(value, secret=settings.push_token)

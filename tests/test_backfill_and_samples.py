@@ -1,6 +1,5 @@
 """UM-REQ-073：单一权威 schema_version=2 历史补推、纯人声代表样片与 R4 全量回归单测。"""
 import base64
-import contextlib
 import hashlib
 import io
 import json
@@ -23,29 +22,23 @@ from office_asr import cli
 from office_asr import push as push_mod
 from office_asr.config import Settings
 from office_asr.push import (
-    ORIGIN_BACKFILL,
-    ORIGIN_REALTIME,
     PRIORITY_BACKFILL,
     PRIORITY_REALTIME,
     PushQueue,
     Pusher,
     _MAX_HARD_WIRE_BYTES,
-    _MAX_WIRE_BYTES,
     _partition_samples_by_wire_budget,
     _payload_fingerprint,
     build_payload,
-    compute_legacy_segment_id,
     normalize_legacy_record,
     parse_retry_after,
     push_target_key,
     read_push_diagnostics,
     read_queue_status,
     receipt_matches,
-    redact_uid,
     stamp_record,
 )
 from office_asr.samples import (
-    MAX_SAMPLE_BYTES,
     OGG_MAGIC,
     SAMPLE_VALIDATOR_VERSION,
     _quote_for_clip_window,
@@ -634,7 +627,6 @@ class R4ArchitectureAndRegressionTest(unittest.TestCase):
         self.assertEqual(st, "unavailable")
 
     def test_k9_missing_ffmpeg_releases_queued_slots_and_zero_sample_counts_attempts(self):
-        url_key = push_target_key(self.push_url)
         p = Pusher(self.settings)
         ledger = self.root / "2026-12-15" / "transcripts.jsonl"
         rows = []
@@ -906,7 +898,6 @@ class R5BoundaryRegressionTest(unittest.TestCase):
                          read_push_diagnostics(self.root, EP_A, push_url=url_a)["pending"])
 
     def test_m2_cross_endpoint_writing_recovery_preserves_original_record(self):
-        ledger = self.root / "2026-12-15" / "transcripts.jsonl"
         rec = dict(FIXTURE["valid_short_answer"], segment_id="m2_orig", full_text="原点断点")
         stamp_record(rec, datetime.fromisoformat(rec["start_time"]),
                      datetime.fromisoformat(rec["end_time"]), self.settings, endpoint_id=EP_A)
@@ -1414,7 +1405,6 @@ class R6SignoffRegressionTest(unittest.TestCase):
         self.assertIn("unbound_pending=1", buf.getvalue())
 
         # Q4：活跃租约的空键行绝不被搬动；同 UID 空键 acked 不得覆盖已绑定 pending 目标
-        uk_a = push_target_key(url_a)
         with qa._db(write=True) as db:
             db.execute("UPDATE items SET lease_until=? WHERE external_uid='q4_unbound'", (time.time() + 30.0,))
         PushQueue(self.root, EP_A, push_url=url_a)

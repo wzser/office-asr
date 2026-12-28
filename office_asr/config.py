@@ -65,7 +65,8 @@ class Settings:
     # ---- 声纹库
     bank_path: str = field(default="speaker_bank.json", repr=False)   # 留空则关闭跨片段 ID
     bank_match_thr: float = 0.60
-    bank_max_speakers: int = 60
+    bank_max_speakers: int = 64   # 只限制未认领中心，已确认中心独立保护
+    bank_legacy_sha256: str = field(default="", repr=False)
     bank_max_weight: float = 300.0
     # ---- 说话人聚类
     diar_dist_thr: float = 0.65

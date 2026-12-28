@@ -12,16 +12,24 @@ import sys
 import threading
 import time
 from dataclasses import asdict
-from datetime import datetime
+from datetime import datetime, timedelta
 from itertools import chain
 from pathlib import Path
 from urllib.parse import urlparse
+from uuid import uuid4
 
 import numpy as np
 
 from .archive import append_ledger, compress_to_opus, resolve_ffmpeg
-from .devices import (StreamCloseError, close_input_stream, iter_file_frames,
-                      open_input_stream, refresh_devices, select_device)
+from .devices import (
+    StreamCloseError,
+    close_input_stream,
+    iter_file_frames,
+    open_input_stream,
+    refresh_devices,
+    select_device,
+)
+from .quality import levels
 
 log = logging.getLogger(__name__)
 
@@ -106,7 +114,12 @@ class Capture:
         self.ffmpeg = resolve_ffmpeg()
         self.pusher = None
         if settings.transcribe and any((settings.push_endpoint_id, settings.push_url, settings.push_token)):
-            from .push import _MISSING_ENDPOINT_MSG, Pusher, resolve_push_config, resolve_push_endpoint_id
+            from .push import (
+                _MISSING_ENDPOINT_MSG,
+                Pusher,
+                resolve_push_config,
+                resolve_push_endpoint_id,
+            )
             has_url = bool((settings.push_url or "").strip())
             has_token = bool((settings.push_token or "").strip())
             has_ep = bool((settings.push_endpoint_id or "").strip())
@@ -137,6 +150,11 @@ class Capture:
         self.seg_start_dt = None
         self.silence_chunks = 0
         self.speech_chunks = 0
+        self._stream_id = uuid4().hex
+        self._frame_end = None
+        self._asr_context = None
+        self._continuation = False
+        self._confident = 0
 
     # ------------------------------------------------------------ 归档
     def _worker(self):
@@ -145,8 +163,11 @@ class Capture:
             if item is None:
                 self.worker_q.task_done()
                 break
-            frames, start_dt, end_dt = item
+            frames, start_dt, end_dt, stream_id = item
             try:
+                self._asr_context = {
+                    "v": 1, "stream": stream_id, "start_ms": round(start_dt.timestamp() * 1000)
+                }
                 self._archive_one(frames, start_dt, end_dt)
             except Exception as e:
                 log.error("归档失败：%s", e)
@@ -155,12 +176,28 @@ class Capture:
 
     def _request_asr(self, wav_path):
         import requests
+        context = dict(self._asr_context or {})
+        sync = None
+        if self.pusher and self.s.bank_path and not self.replay_file:
+            try:
+                sync = self.pusher.speaker_sync_for_capture()
+            except OSError:
+                log.warning("共享声纹目录不可写，本次仅转写")
+            if sync:
+                context["session"] = sync.session
         with open(wav_path, "rb") as f:
             resp = requests.post(self.s.endpoint,
+                                 data={"context": json.dumps(context)} if context else {},
                                  files={"file": (wav_path.name, f, "audio/wav")},
-                                 timeout=self.s.asr_timeout_sec)
+                                 timeout=self.s.asr_timeout_sec, allow_redirects=False)
             resp.raise_for_status()
-            return resp.json()
+            result = resp.json()
+        if sync:
+            try:
+                sync.observe(result.get("bank_generation"))
+            except OSError:
+                log.warning("本地反馈缓存不可写，保留转写")
+        return result
 
     def _archive_one(self, frames, start_dt, end_dt):
         import soundfile as sf
@@ -201,6 +238,7 @@ class Capture:
                 "end_time": end_dt.isoformat(),
                 "duration_sec": round(len(audio_np) / s.sample_rate, 2),
                 "audio_file": str(final_opus),
+                "pickup": levels(audio_np, s.sample_rate),
                 "full_text": "",
                 "utterances": [],
             }
@@ -230,32 +268,42 @@ class Capture:
             log.info("✅ 已归档 %s~%s（%.1fs）",
                      start_dt.strftime("%H:%M:%S"), end_dt.strftime("%H:%M:%S"),
                      record["duration_sec"])
-            for u in record["utterances"]:
-                log.info("   [%s] %s", u["speaker"], u["text"])
+            if not record["pickup"]["usable"]:
+                log.info("拾音质量受限 %s", record["pickup"])
         except Exception as e:
             # 转写失败时保留原始 WAV，方便之后补转写
             log.error("处理异常，保留原始 WAV（%s）：%s", tmp_wav, e)
 
     # ------------------------------------------------------------ 切片状态机
-    def _reset_segment(self):
+    def _reset_segment(self, continuing=False):
         self.is_recording = False
         self.recording_frames = []
         self.seg_start_dt = None
         self.speech_chunks = self.silence_chunks = 0
+        self._confident = 0
+        self._continuation = continuing
         # pre_roll 只在“监听中”才追加，录音期间一直是冻结的。不清空的话，强制切片
         # （单段顶到 max_segment_sec）后下一段会拿上一段开始前的旧音频当开头。
         self.pre_roll.clear()
-        self.vad.reset_states()
+        if not continuing:
+            self.vad.reset_states()
 
-    def _close_segment(self, end_dt):
+    def _close_segment(self, continuing=False):
         trim = max(0, self.silence_chunks - self.s.pre_roll_chunks)
         valid = self.recording_frames[:-trim] if trim > 0 else self.recording_frames
-        self.worker_q.put((valid, self.seg_start_dt, end_dt))
-        self._reset_segment()
+        tail = self.recording_frames[-trim:] if trim else []
+        end_dt = self.seg_start_dt + timedelta(
+            seconds=sum(len(f) for f in valid) / self.s.sample_rate)
+        if valid and self.speech_chunks:
+            self.worker_q.put((valid, self.seg_start_dt, end_dt, self._stream_id))
+        self._reset_segment(continuing)
+        self.pre_roll.extend(tail)
 
-    def _filter_or_close(self):
-        if self.speech_chunks >= self.min_speech_chunks:
-            self._close_segment(datetime.now())
+    def _filter_or_close(self, continuing=False):
+        short_answer = (not self.replay_file and self._confident * self.s.chunk_samples
+                        >= 0.48 * self.s.sample_rate)
+        if self.speech_chunks >= self.min_speech_chunks or self._continuation or short_answer:
+            self._close_segment(continuing)
         else:
             log.info("⚪ 过滤短杂音（< %.1fs），忽略", self.s.min_speech_sec)
             self._reset_segment()
@@ -288,28 +336,41 @@ class Capture:
         if self._chunk_count % 8 == 0:
             self._render_status()
 
-        is_speech = self._speech_prob(chunk) >= s.vad_threshold
+        prob = self._speech_prob(chunk)
+        is_speech = prob >= s.vad_threshold
+        self._frame_end = (datetime.now() if self._frame_end is None else
+                           self._frame_end + timedelta(seconds=len(chunk)/s.sample_rate))
 
         if not self.is_recording:
-            self.pre_roll.append(chunk)
-            if is_speech:
+            if is_speech or self._continuation:
                 self.is_recording = True
-                self.seg_start_dt = datetime.now()
-                self.recording_frames = list(self.pre_roll) or [chunk]
-                self.speech_chunks = 1
-                self.silence_chunks = 0
+                self.recording_frames = [*self.pre_roll, chunk]
+                self.seg_start_dt = self._frame_end - timedelta(
+                    seconds=sum(len(f) for f in self.recording_frames)/s.sample_rate)
+                self.speech_chunks = int(is_speech)
+                self._confident = int(prob >= .90)
+                self.silence_chunks = int(not is_speech)
                 log.info("🔴 检测到对话，开始切片（%s）", self.seg_start_dt.strftime("%H:%M:%S"))
+            else:
+                self.pre_roll.append(chunk)
             return
 
         self.recording_frames.append(chunk)
         if is_speech:
             self.speech_chunks += 1
+            self._confident += int(prob >= .90)
             self.silence_chunks = 0
         else:
             self.silence_chunks += 1
-        if (self.silence_chunks >= self.max_silence_chunks
-                or len(self.recording_frames) >= self.max_seg_chunks):
+        # Prefer a pause in the last two seconds. At a hard cut keep the VAD
+        # state and the next frame, without feeding any frame to ASR twice.
+        near_cap = len(self.recording_frames) >= max(
+            self.max_seg_chunks * .9, self.max_seg_chunks - 2*s.sample_rate/s.chunk_samples)
+        if self.silence_chunks >= self.max_silence_chunks or (
+                near_cap and self.silence_chunks*s.chunk_samples >= .32*s.sample_rate):
             self._filter_or_close()
+        elif len(self.recording_frames) >= self.max_seg_chunks:
+            self._filter_or_close(continuing=True)
 
     # ------------------------------------------------------------ 启动自检
     def _calibrate(self, chunks):
@@ -357,7 +418,7 @@ class Capture:
         log.info("   环境音在 VAD 上最大概率 %.3f，超过阈值 %.2f 的帧 %d/%d",
                  max_prob, s.vad_threshold, over, len(frames))
 
-        if over > 0:
+        if over > 0 and floor_db > -50 and peak_db - floor_db < 18:
             new_thr = min(0.9, round(max_prob + 0.05, 2))
             if new_thr > s.vad_threshold:
                 log.warning("   环境噪声会误触发 VAD，阈值自动 %.2f → %.2f",
@@ -366,6 +427,8 @@ class Capture:
             if s.vad_threshold <= max_prob:
                 log.warning("   噪声概率 %.3f 已高于阈值 %.2f，仍会误触发；"
                             "建议换麦克风位置或调低系统输入音量", max_prob, s.vad_threshold)
+        elif over:
+            log.info("自检中存在语音或瞬态，保留原阈值")
         else:
             log.info("   环境噪声不触发 VAD，阈值保持 %.2f", s.vad_threshold)
 
@@ -379,6 +442,7 @@ class Capture:
             log.warning("   底噪 %.1f dB 偏高，误触发概率较大", floor_db)
 
         # 自检期间的帧照常送进状态机，不丢音频
+        self._frame_end = datetime.now() - timedelta(seconds=len(x)/s.sample_rate)
         for f in frames:
             self._process_chunk(f)
 
@@ -418,7 +482,7 @@ class Capture:
             self._reset_segment()
         elif disconnected:
             # 拔线可能截短一句话，不能按短杂音过滤。
-            self._close_segment(datetime.now())
+            self._close_segment()
         else:
             self._filter_or_close()
 
@@ -426,6 +490,9 @@ class Capture:
         try:
             self._drain(mic.audio_q, disconnected=bool(mic.error))
         finally:
+            self.pre_roll.clear()
+            self._frame_end = None
+            self._stream_id = uuid4().hex
             close_input_stream(mic.stream)
 
     def _reconnect(self, original_name, lost_at):

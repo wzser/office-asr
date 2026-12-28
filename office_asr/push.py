@@ -30,7 +30,6 @@ from .samples import (
     SAMPLE_VALIDATOR_VERSION,
     can_direct_read_single_speaker,
     compute_intervals_sha256,
-    extract_speaker_samples,
     extract_speaker_samples_ex,
     has_trusted_raw_speakers,
     is_valid_ogg_file,
@@ -65,14 +64,14 @@ _SAMPLE_REALTIME_BUDGET_SEC = 5.0
 _SAMPLE_BACKFILL_BUDGET_SEC = 15.0
 _SAMPLE_DEFER_RETRY_SEC = 10
 _SAMPLE_MISSING_FFMPEG_RETRY_SEC = 60
-_MAX_HTTP_RESPONSE_BYTES = 256 * 1024
+_MAX_HTTP_RESPONSE_BYTES = 4 * 1024 * 1024  # bounded full snapshot with up to 2000 members
 _MAX_RETRY_AFTER_DIGITS = 9
 _UID_LOOKUP_BATCH = 200
 _CONTRACT_RECEIPT_KEYS = (
     "endpoint_id", "external_uid", "inserted", "status",
-    "cursor", "samples_stored", "speaker_sample_counts",
+    "cursor", "samples_stored", "speaker_sample_counts", "speaker_sync",
 )
-_OPTIONAL_INSERTED_KEYS = frozenset({"cursor", "samples_stored", "speaker_sample_counts"})
+_OPTIONAL_INSERTED_KEYS = frozenset({"cursor", "samples_stored", "speaker_sample_counts", "speaker_sync"})
 _SAFE_STATIC_REDIRECT_SEGMENTS = frozenset({
     "login", "signin", "sign-in", "logout", "auth", "sso", "oauth", "oauth2", "authorize", "callback",
 })
@@ -950,7 +949,7 @@ def _extract_speaker_ids_from_payload(payload):
     for row in (payload.get("utterances") or ()):
         if isinstance(row, dict):
             spk = row.get("speaker")
-            if isinstance(spk, str) and spk.strip() and spk not in seen:
+            if isinstance(spk, str) and spk.strip() and spk != "未知" and spk not in seen:
                 seen.add(spk)
                 out.append(spk)
     return out
@@ -1014,7 +1013,7 @@ def receipt_matches(body, endpoint_id, external_uid, sent_sample_count=None):
             or body.get("external_uid") != external_uid):
         return False
     if (body.get("status") == "pending_review"
-            and body.keys() == {"endpoint_id", "external_uid", "status"}):
+            and body.keys() - {"speaker_sync"} == {"endpoint_id", "external_uid", "status"}):
         return "pending_review"
     inserted = body.get("inserted")
     if type(inserted) is not int or inserted not in (0, 1):
@@ -3921,6 +3920,27 @@ class Pusher:
         self._sample_scan_cache = {}
         self._sample_scan_generation = 0
         self._item_backed_off = False
+        self.sync = None
+        self._sync_binding = None
+        self._sync_retry_at = 0.0
+
+    def speaker_sync_for_capture(self):
+        """Bind only at a live ASR request, never while draining history."""
+        from .feedback import SpeakerSync
+
+        try:
+            cfg = resolve_push_config(self.s)
+        except ValueError:
+            self.sync = None
+            return None
+        binding = (self.s.path("bank_path"), push_target_key(cfg.url), cfg.endpoint_id,
+                   self.s.endpoint, self.s.room_id)
+        if self.sync is None or binding != self._sync_binding:
+            self.sync = None
+            self._sync_retry_at = 0.0
+            self.sync = SpeakerSync(*binding)
+            self._sync_binding = binding
+        return self.sync
 
     def _lease_ttl(self, is_backfill=False):
         """M7：动态租期覆盖准备预算 + 完整请求超时 + 安全缓冲。"""
@@ -3932,6 +3952,16 @@ class Pusher:
             return push_target_key(resolve_push_config(self.s).url)
         except ValueError:
             return push_target_key(self.s.push_url)
+
+    def _consume_speaker_sync(self, url_key, ticket, retried_legacy, body):
+        if retried_legacy:
+            self._sync_retry_at = time.monotonic() + 600
+        sync = self.sync
+        if ticket and sync and self._current_url_key() == url_key:
+            try:
+                sync.accept(ticket, body.get("speaker_sync"))
+            except OSError:
+                log.warning("声纹反馈暂不可写，随下一次实时分段重试")
 
     def _wake_rescan(self):
         self._rescan_event.set()
@@ -4860,6 +4890,18 @@ class Pusher:
         samples, body_bytes, _, _ = _partition_samples_by_wire_budget(
             payload, samples, hard_bytes=_MAX_HARD_WIRE_BYTES
         )
+        # Keep sample selection unchanged. Spend only spare bytes on extensions.
+        ticket = None
+        retried_legacy = False
+        sync = self.sync
+        if item_prio == PRIORITY_REALTIME and sync and now_mono >= self._sync_retry_at:
+            ticket = sync.prepare(url_key, cfg.endpoint_id)
+            if ticket:
+                candidate = _serialize_wire_bytes(dict(payload, speaker_sync=ticket[1]), samples)
+                if len(candidate) <= _MAX_HARD_WIRE_BYTES:
+                    body_bytes = candidate
+                else:
+                    ticket = None
         if len(body_bytes) > _MAX_HARD_WIRE_BYTES:
             ok = self.queue.mark_failed(
                 uid, "纯文字载荷超出 4 MiB 上限", url_key=url_key,
@@ -4897,7 +4939,19 @@ class Pusher:
         try:
             try:
                 resp = self._send_wire_bytes(cfg, body_bytes)
-                if samples and resp.status_code in (400, 413):
+                if ticket and resp.status_code == 400:
+                    # Legacy strict field allowlist. Repeat the same facts and samples.
+                    ticket = None
+                    retried_legacy = True
+                    if not self.queue.verify_item_lease(
+                        url_key, uid, lease_version, lease_ttl=send_ttl,
+                        check_realtime_preempt=(origin == ORIGIN_BACKFILL),
+                        expected_audio_key=verify_ak, expected_intervals_sha256=verify_ish,
+                    ):
+                        self.queue.release_item_lease(url_key, uid, lease_version)
+                        return False
+                    resp = self._send_wire_bytes(cfg, _serialize_wire_bytes(payload, samples))
+                if samples and resp.status_code in (400, 413) and not retried_legacy:
                     log.warning(
                         "分段 %s 带样片返回 HTTP %d，降级为纯文字重试",
                         redact_uid(uid, cfg.token), resp.status_code,
@@ -4907,6 +4961,7 @@ class Pusher:
                         self.queue.release_item_lease(url_key, uid, lease_version)
                         return True
                     samples = []
+                    ticket = None
                     body_bytes = _serialize_wire_bytes(payload, [])
                     if len(body_bytes) > _MAX_HARD_WIRE_BYTES:
                         return self.queue.mark_failed(
@@ -4919,13 +4974,14 @@ class Pusher:
                         return False
                     resp = self._send_wire_bytes(cfg, body_bytes)
                 if resp.status_code in (400, 413):
+                    rejected = "原载荷" if retried_legacy else "纯文字"
                     ok = self.queue.mark_failed(
-                        uid, "HTTP %d 纯文字拒收" % resp.status_code,
+                        uid, f"HTTP {resp.status_code} {rejected}拒收",
                         url_key=url_key, lease_version=lease_version, require_owner=True,
                     )
                     if ok:
-                        log.error("分段 %s 纯文字返回 HTTP %d，已隔离避免堵死队首",
-                                  redact_uid(uid, cfg.token), resp.status_code)
+                        log.error("分段 %s %s返回 HTTP %d，已隔离避免堵死队首",
+                                  redact_uid(uid, cfg.token), rejected, resp.status_code)
                     return ok
             finally:
                 if origin == ORIGIN_BACKFILL:
@@ -4982,10 +5038,13 @@ class Pusher:
         matched = receipt_matches(body, self.queue.endpoint_id, uid, sent_sample_count=len(samples))
         if matched == "pending_review":
             self._reset_backoff()
-            return self.queue.mark_pending_review(
+            marked = self.queue.mark_pending_review(
                 uid, "归属待核", url_key=url_key,
                 lease_version=lease_version, require_owner=True,
             )
+            if marked:
+                self._consume_speaker_sync(url_key, ticket, retried_legacy, body)
+            return marked
         if matched is not True:
             attempts, _, _ = self.queue.record_item_receipt_failure_atomic(url_key, uid, lease_version)
             if attempts:
@@ -5003,6 +5062,7 @@ class Pusher:
             lease_version=lease_version, require_owner=True,
         )
         if acked:
+            self._consume_speaker_sync(url_key, ticket, retried_legacy, body)
             self._sample_scan_generation += 1
             if reset_speakers:
                 self._wake_rescan()

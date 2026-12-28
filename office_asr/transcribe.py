@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 
 from .normalize import TextNormalizer, load_terms
+from .quality import inspect_audio
 
 log = logging.getLogger(__name__)
 
@@ -19,6 +20,7 @@ def pick_compute_device(override=""):
     if override:
         return override
     import torch
+
     if platform.machine() == "arm64" and torch.backends.mps.is_available():
         return "mps"
     if torch.cuda.is_available():
@@ -31,8 +33,9 @@ class Transcriber:
 
     def __init__(self, settings):
         from funasr import AutoModel
-        from .diar import ThresholdCluster
+
         from .bank import SpeakerBank
+        from .diar import ThresholdCluster
 
         self.settings = settings
         device = pick_compute_device(settings.compute_device)
@@ -55,19 +58,29 @@ class Transcriber:
             min_size=settings.diar_min_size,
             max_num_spks=settings.diar_max_spks,
         )
-        self.bank = (SpeakerBank(
-            settings.bank_path,
-            match_thr=settings.bank_match_thr,
-            max_speakers=settings.bank_max_speakers,
-            max_weight=settings.bank_max_weight,
-        ) if settings.bank_path else None)
-        log.info("声纹库：%s，已有 %d 个说话人",
-                 settings.bank_path or "已关闭",
-                 len(self.bank.speakers) if self.bank else 0)
+        self.bank = (
+            SpeakerBank(
+                settings.bank_path,
+                match_thr=settings.bank_match_thr,
+                max_speakers=settings.bank_max_speakers,
+                max_weight=settings.bank_max_weight,
+                legacy_sha256=settings.bank_legacy_sha256,
+            )
+            if settings.bank_path
+            else None
+        )
+        if self.bank:
+            self.model.cb_model.evidence = self.bank.evidence
+        log.info(
+            "声纹库：%s，已有 %d 个说话人",
+            settings.bank_path or "已关闭",
+            len(self.bank.speakers) if self.bank else 0,
+        )
         self.hotwords = self._load_hotwords(settings)
-        self.normalizer = (TextNormalizer(load_terms(settings.terms_file))
-                           if settings.normalize else None)
-        log.info("热词：%s", self.hotwords or "未设置")
+        self.normalizer = (
+            TextNormalizer(load_terms(settings.terms_file)) if settings.normalize else None
+        )
+        log.info("热词：%s", "已设置" if self.hotwords else "未设置")
         log.info("文本规整：%s", "已关闭" if self.normalizer is None else "已开启")
 
     @staticmethod
@@ -97,43 +110,59 @@ class Transcriber:
         # 会被整个当成路径而直接放弃，补一个尾空格避开这个分支。
         return s + " " if s.endswith(".txt") else s
 
-    def _stable_ids(self, sentences, centers):
-        """把片段内的簇编号映射成跨片段稳定的说话人编号。"""
-        if self.bank is None or centers is None:
-            return {}
-        centers = np.asarray(centers, dtype=np.float64)
-        if centers.ndim != 2 or centers.shape[0] == 0:
-            return {}
-        K = centers.shape[0]
-        # 用各簇的语音时长做权重：说得多的人声纹更新得多
-        weights = np.full(K, 0.5)
-        for s in sentences:
-            k = s.get("spk", 0)
-            if 0 <= k < K:
-                weights[k] += max(0.0, (s.get("end", 0) - s.get("start", 0)) / 1000.0)
-        ids = self.bank.assign(centers, weights)
-        return {i: ids[i] for i in range(len(ids))}
-
-    def transcribe(self, path):
-        kwargs = dict(input=str(path), batch_size_s=300,
-                      return_spk_res=True, return_spk_center=True, disable_pbar=True)
+    def transcribe(self, path, context=None):
+        kwargs = {
+            "input": str(path),
+            "batch_size_s": 300,
+            "return_spk_res": True,
+            "return_spk_center": True,
+            "disable_pbar": True,
+        }
         if self.hotwords:
             kwargs["hotword"] = self.hotwords
+        self.frozen_sentences = 0
         res = self.model.generate(**kwargs)
         if not res:
             return {"text": "", "sentences": []}
         item = res[0]
         raw = item.get("sentence_info", [])
-        local2stable = self._stable_ids(raw, item.get("spk_embedding_center"))
-        sentences = [{
-            "speaker": "spk_%d" % local2stable.get(s.get("spk", 0), s.get("spk", 0)),
-            "start_ms": s.get("start", 0),
-            "end_ms": s.get("end", 0),
-            "text": s.get("text", ""),
-        } for s in raw]
+        context = context or {}
+        centers = item.get("spk_embedding_center")
+        ids, generation = [], None
+        updated = []
+        if self.bank is not None and centers is not None and np.ndim(centers) == 2:
+            seconds, blocked, good, learnable = inspect_audio(path, raw, len(centers))
+            learnable -= self.model.cb_model.unstable
+            ids, updated, generation = self.bank.resolve(
+                centers, seconds, raw, good, blocked, context, learnable
+            )
+        self.frozen_sentences = sum(
+            not (0 <= s.get("spk", -1) < len(updated) and updated[s["spk"]]) for s in raw
+        )
+
+        def speaker(k):
+            if self.bank is None:
+                return f"spk_{k}"
+            if 0 <= k < len(ids) and ids[k] is not None:
+                return f"spk_{ids[k]}"
+            # Empty bank with insufficient evidence: no enrollment, no synthetic ID.
+            return "未知"
+
+        sentences = [
+            {
+                "speaker": speaker(s.get("spk", -1)),
+                "start_ms": s.get("start", 0),
+                "end_ms": s.get("end", 0),
+                "text": s.get("text", ""),
+            }
+            for s in raw
+        ]
         text = item.get("text", "")
         if self.normalizer is not None:
             text = self.normalizer(text)
             for s in sentences:
                 s["text"] = self.normalizer(s["text"])
-        return {"text": text, "sentences": sentences}
+        result = {"text": text, "sentences": sentences}
+        if generation and context.get("session"):
+            result["bank_generation"] = generation
+        return result
