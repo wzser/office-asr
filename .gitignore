@@ -6,6 +6,7 @@ speaker_bank.json
 *.feedback.lock
 *.isolated-*
 speaker_bank.json.lock
+speaker_bank.json.watermark
 .pytest_cache/
 .ruff_cache/
 office_asr.json

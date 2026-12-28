@@ -41,6 +41,7 @@ baseline = target == "BASELINE"
 refs = ("49d63ce", "8028a58") if baseline else (target, target)
 images = set()
 mounts = set()
+uids = set()
 for role, container, ref in zip(("server", "capture"), (server, capture), refs):
     rev, expected = source(ref)
     def inspect(template):
@@ -58,6 +59,10 @@ for role, container, ref in zip(("server", "capture"), (server, capture), refs):
     if observed != expected:
         raise SystemExit(role + " package differs from " + rev)
     if not baseline:
+        uid = run("docker", "exec", container, "python", "-B", "-c", "import os; print(os.geteuid())")
+        if not uid.isdecimal():
+            raise SystemExit(role + " runtime UID unavailable")
+        uids.add(uid)
         if inspect('{{index .Config.Labels "org.opencontainers.image.revision"}}') != rev:
             raise SystemExit(role + " missing or incorrect revision label")
         if inspect("{{.HostConfig.NetworkMode}}") == "host" or json.loads(
@@ -67,4 +72,6 @@ for role, container, ref in zip(("server", "capture"), (server, capture), refs):
     print(role, rev, image)
 if len(mounts) != 1 or (not baseline and len(images) != 1):
     raise SystemExit("check shared volume and image identity")
+if not baseline and len(uids) != 1:
+    raise SystemExit("feedback is mode 0600 and requires the same numeric UID")
 PY

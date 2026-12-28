@@ -4951,7 +4951,10 @@ class Pusher:
                         self.queue.release_item_lease(url_key, uid, lease_version)
                         return False
                     resp = self._send_wire_bytes(cfg, _serialize_wire_bytes(payload, samples))
-                if samples and resp.status_code in (400, 413) and not retried_legacy:
+                if samples and resp.status_code in (400, 413):
+                    # A rejection without speaker_sync implicates the samples
+                    # or text. Success without samples cannot prove legacy UM.
+                    retried_legacy = False
                     log.warning(
                         "分段 %s 带样片返回 HTTP %d，降级为纯文字重试",
                         redact_uid(uid, cfg.token), resp.status_code,
@@ -4968,7 +4971,7 @@ class Pusher:
                             uid, "纯文字载荷超出 4 MiB 上限", url_key=url_key,
                             lease_version=lease_version, require_owner=True,
                         )
-                    # Q1：实时降级二次发送前条件续租，确保第 2 次 POST 绝不跨过首轮租期引发双发！
+                    # 纯文本 POST 前再续租，包括已去掉同步字段重试过的分段。
                     renew_ttl = max(_LEASE_TTL_SEC, float(self.s.push_timeout_sec) + 30.0)
                     if not self.queue.renew_item_lease(url_key, uid, lease_version, lease_ttl=renew_ttl):
                         return False

@@ -6,6 +6,7 @@ import logging
 import math
 import os
 import re
+import secrets
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -50,15 +51,31 @@ class SpeakerBank:
         self.max_weight = max(1.0, float(max_weight))
         self.legacy_sha256 = legacy_sha256
         self.allocations = 0
-        self._fresh()
+        self._next_id = 0
         with exclusive(self.path):
+            self.generation = None
+            self.previous = None
+            if not self.path:
+                self._fresh()
             self._load()
+
+    def _watermark(self):
+        if not self.path:
+            return self._next_id
+        try:
+            value = json.loads(Path(str(self.path) + ".watermark").read_bytes())
+        except FileNotFoundError:
+            return self._next_id
+        if type(value) is not int or value < 0:
+            raise ValueError("声纹编号高水位无效")
+        return max(value, self._next_id)
 
     def _fresh(self):
         self.generation = uuid4().hex
         self.speakers = []
-        # A fresh namespace on every reset, even if both bank and cache vanished.
-        self._next_id = uuid4().int
+        # Keep a separate high water across bank loss or restoration. Only a
+        # new generation takes a random jump. Normal allocations are sequential.
+        self._next_id = self._watermark() + 10000 + secrets.randbelow(990000)
         self.previous = None
 
     def _load(self):
@@ -92,7 +109,7 @@ class SpeakerBank:
                     or sid < 0
                     or sid in ids
                     or center.ndim != 1
-                    or not 0 < np.linalg.norm(center) < math.inf
+                    or not 1e-9 <= np.linalg.norm(center) < math.inf
                     or not 0 < weight < math.inf
                     or not all(
                         s.get(key) is None or isinstance(s[key], str)
@@ -105,7 +122,7 @@ class SpeakerBank:
                 rows.append(
                     {
                         "id": sid,
-                        "center": center,
+                        "center": _norm(center),
                         "weight": weight,
                         "hits": int(s.get("hits", 0)),
                         "first_seen": s.get("first_seen"),
@@ -124,12 +141,15 @@ class SpeakerBank:
         if generation != self.generation:
             self.previous = None
         self.generation, self.speakers = generation, rows
-        self._next_id = next_id
-        if legacy:
+        self._next_id = max(next_id, self._watermark())
+        if legacy or self._next_id != next_id:
             self._save()
 
     def _save(self):
         if self.path:
+            # Reserve before publishing a snapshot, including on reset. A
+            # crash between writes can skip numbers but cannot reissue one.
+            atomic_json(str(self.path) + ".watermark", self._next_id)
             atomic_json(
                 self.path,
                 {
@@ -169,8 +189,7 @@ class SpeakerBank:
 
     def _add(self, center, weight):
         now = _now()
-        # Draw at allocation, not before saving a snapshot that may be restored.
-        sid = self._next_id + uuid4().int
+        sid = self._next_id
         self._next_id = sid + 1
         self.allocations += 1
         self.speakers.append(
@@ -189,7 +208,7 @@ class SpeakerBank:
         w = min(row["weight"], self.max_weight)
         step = min(seconds, 8.0, w * 0.2)
         row.update(
-            center=_norm(row["center"] * w + center * step),
+            center=_norm(_norm(row["center"]) * w + _norm(center) * step),
             hits=row["hits"] + 1,
             last_seen=_now(),
             weight=min(self.max_weight, w + seconds),
@@ -252,7 +271,13 @@ class SpeakerBank:
                 gap = best - scores[prev_idx]
                 # Never bridge a different confirmed identity or a decisive
                 # acoustic switch. No vector is ever moved between members.
-                conflict = not same and raw_id(sid) in groups and raw_id(prev) in groups
+                confirmed = raw_id(sid) in groups
+                previous_confirmed = raw_id(prev) in groups
+                conflict = not same and (
+                    (confirmed and previous_confirmed)
+                    or best >= max(0.73, self.match_thr + 0.08)
+                    or ((confirmed or previous_confirmed) and best >= self.match_thr)
+                )
                 # A second prototype of the very same confirmed person is
                 # not a competing identity. Prefer the active raw ID when it
                 # also matches directly and the other center is not definitive.
@@ -263,7 +288,11 @@ class SpeakerBank:
                     and (weak or margin < 0.065 or best < 0.73)
                 )
                 near_tie = (
-                    not conflict and direct >= 0.58 and gap < 0.045 and scores[prev_idx] >= 0.40
+                    not conflict
+                    and (weak or best < max(0.73, self.match_thr + 0.08))
+                    and direct >= 0.58
+                    and gap < 0.045
+                    and scores[prev_idx] >= 0.40
                 )
                 if sibling or near_tie:
                     sid = prev
@@ -278,7 +307,17 @@ class SpeakerBank:
             with exclusive(str(self.path) + ".feedback" if self.path else None):
                 yield
 
-    def resolve(self, centers, seconds, sentences, good, blocked, context, learnable=None):
+    def resolve(
+        self,
+        centers,
+        seconds,
+        sentences,
+        good,
+        blocked,
+        context,
+        learnable=None,
+        learning_centers=None,
+    ):
         """Assign from a frozen bank. Only strong, unique winners may learn."""
         x = np.asarray(centers, dtype=np.float64)
         if x.ndim != 2 or not len(x):
@@ -287,6 +326,9 @@ class SpeakerBank:
         learnable = good if learnable is None else good.intersection(learnable)
         seconds = np.zeros(len(x)) if seconds is None else np.asarray(seconds)
         x = _norm(x)
+        train = x.copy() if learning_centers else x
+        for k, center in (learning_centers or {}).items():
+            train[k] = _norm(center)
         with self._transaction():
             session = context.get("session")
             groups, protected = bank_view(self.path, self.generation, session)
@@ -296,11 +338,14 @@ class SpeakerBank:
             if existing and existing[0]["center"].shape != x[0].shape:
                 self.previous = None
                 return ids, allow_bank_update, self.generation
-            sim = (
-                _norm(np.stack([r["center"] for r in existing])) @ x.T
-                if existing
-                else np.empty((0, len(x)))
+            matrix = (
+                np.stack([r["center"] for r in existing]) if existing else np.empty((0, x.shape[1]))
             )
+            sim = matrix @ x.T
+            row_by_id = {row["id"]: i for i, row in enumerate(existing)}
+            novel_limit = min(0.48, self.match_thr)
+            confirmed = [i for i, r in enumerate(existing) if raw_id(r["id"]) in groups]
+            gray = set()
             previous = self._prior(context)
             start = context.get("start_ms", 0)
             spans = {}
@@ -337,29 +382,55 @@ class SpeakerBank:
                     ids[k] = sid
                 else:
                     winner, best, margin = None, -1.0, 2.0
-                # A continuity decision is never a training target. The margin
-                # includes siblings, even when both belong to the same person.
                 if (
                     weak
-                    or margin < 0.045
                     or k not in learnable
-                    or (winner and ids[k] != winner["id"])
+                    or not np.isfinite(train[k]).all()
+                    or np.linalg.norm(train[k]) < 0.99
+                    or not np.isfinite(seconds[k])
                 ):
                     continue
+                # Compare the clean core independently. Never train another
+                # raw ID on the strength of a continuity or group decision.
+                clean_best, clean_margin = best, margin
+                if existing and learning_centers and k in learning_centers:
+                    clean_id, _, clean_best, clean_margin = self._choose(
+                        matrix @ train[k], existing, groups, None, train[k], False
+                    )
+                    if clean_id != winner["id"] and max(best, clean_best) >= novel_limit:
+                        continue
+                # The top-two margin is meaningful only for updating an
+                # existing center. Two poor matches do not veto a new voice.
+                if seconds[k] >= 2.4 and max(best, clean_best) < novel_limit:
+                    novel.append(k)
+                    continue
+                if not winner or ids[k] != winner["id"]:
+                    continue
                 if (
-                    winner is not None
-                    and ids[k] == winner["id"]
-                    and seconds[k] >= 2.0
-                    and best >= max(0.73, self.match_thr + 0.08)
-                    and margin >= 0.065
+                    seconds[k] >= 2.0
+                    and min(best, clean_best) >= max(0.73, self.match_thr + 0.08)
+                    and min(margin, clean_margin) >= 0.045
                 ):
                     updates.append((k, winner))
-                elif best < min(0.48, self.match_thr - 0.12) and seconds[k] >= 2.4:
-                    novel.append(k)
+                elif (
+                    seconds[k] >= 2.4
+                    and max(best, clean_best) < self.match_thr
+                    and not any(sim[i, k] >= novel_limit for i in confirmed)
+                ):
+                    # A single gray match is read-only. A second independent
+                    # packet with a strong direct match can establish a visitor.
+                    gray.add(k)
+                    if (
+                        prior is previous
+                        and previous
+                        and previous.get("gray")
+                        and train[k] @ previous["center"] >= 0.73
+                    ):
+                        novel.append(k)
 
             touched = {sid for k, sid in enumerate(ids) if sid is not None and k not in novel}
             for k, row in updates:
-                self._learn(row, x[k], seconds[k])
+                self._learn(row, train[k], seconds[k])
                 allow_bank_update[k] = True
 
             # Promotion/demotion changes only pool membership. An elevated
@@ -367,11 +438,13 @@ class SpeakerBank:
             self._make_room(protected, touched)
             added = []
             for k in novel:
-                close = next((j for j in added if x[k] @ x[j] >= 0.60), None)
+                close = next((j for j in added if train[k] @ train[j] >= 0.60), None)
                 if close is not None:
                     ids[k] = ids[close]
                 elif self._make_room(protected, touched, reserve=1):
-                    ids[k] = self._add(x[k], float(seconds[k]))
+                    while raw_id(self._next_id) in protected:
+                        self._next_id += 1
+                    ids[k] = self._add(train[k], float(seconds[k]))
                     allow_bank_update[k] = True
                     added.append(k)
                 if ids[k] is not None:
@@ -396,12 +469,17 @@ class SpeakerBank:
                     and ids[k] is not None
                     and (
                         k in good
-                        or (raw_id(ids[k]) in groups and sim[:, k].max() >= self.match_thr)
+                        or (
+                            raw_id(ids[k]) in groups
+                            and ids[k] in row_by_id
+                            and sim[row_by_id[ids[k]], k] >= self.match_thr
+                        )
                     )
                 ):
                     self.previous = {
                         "id": ids[k],
-                        "center": x[k].copy(),
+                        "center": train[k].copy(),
+                        "gray": k in gray and k not in novel,
                         "clock": time.monotonic(),
                         "session": session,
                         "stream": context["stream"],

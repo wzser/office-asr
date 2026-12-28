@@ -1,4 +1,4 @@
-"""Offline real-audio comparison. See docs/speaker-upgrade.md for input format."""
+"""Offline real-audio comparison. See docs/speaker-evaluation.md for input format."""
 
 import argparse
 import importlib.util
@@ -163,13 +163,16 @@ def run_arm(args, scratch, name):
     import funasr
     import torch
 
-    from office_asr.feedback import SpeakerSync
-
     if name == "original":
         baseline("ref_server", args.reference)
         from ref_server import config, transcribe
+    elif name == "previous":
+        baseline("previous_server", args.previous)
+        from previous_server import config, transcribe
+        from previous_server.feedback import SpeakerSync
     else:
         from office_asr import config, transcribe
+        from office_asr.feedback import SpeakerSync
     torch.set_num_threads(4)
     bank = args.data / "speaker_bank.json"
     batch = json.loads(args.batch.read_text())
@@ -192,7 +195,7 @@ def run_arm(args, scratch, name):
     settings.bank_legacy_sha256 = sha256(dest.read_bytes()).hexdigest()
     with patch.object(funasr, "AutoModel", local):
         asr = transcribe.Transcriber(settings)
-    if name == "candidate":
+    if name != "original":
         sync = SpeakerSync(dest, "offline", "point", "local", "room")
         sync.observe(asr.bank.generation)
         if not sync.accept(
@@ -284,7 +287,8 @@ def evaluate(args, scratch):
         return report
     # CT-Transformer loads into module-global jieba. Each arm must start in a
     # fresh interpreter; a second model changes token frequencies.
-    for name in ("original", "candidate"):
+    arms = ("original", "previous", "candidate") if args.previous else ("original", "candidate")
+    for name in arms:
         subprocess.run(
             [sys.executable, *sys.argv, "--arm", name, "--scratch", str(scratch)],
             check=True,
@@ -295,7 +299,14 @@ def evaluate(args, scratch):
             reference = rows
             report["mapping_only"] = measure(rows, profiles, initial, reference)
             report["mapping_only"]["allocated"] = allocated
-        report[name] = measure(rows, profiles if name == "candidate" else {}, initial, reference)
+        report[name] = measure(rows, profiles if name != "original" else {}, initial, reference)
+        if name == "previous":
+            previous = rows
+        if name == "candidate" and args.previous:
+            versus_previous = measure(rows, profiles, initial, previous)
+            for key in ("new_join_at_marker", "new_split_at_marker"):
+                if key in versus_previous:
+                    report[name][key + "_vs_previous"] = versus_previous[key]
         report[name]["allocated"] = allocated
         report[name]["allocated_per_hour"] = round(3600 * allocated / report[name]["audio_sec"], 2)
         if name == "original":
@@ -338,8 +349,11 @@ if __name__ == "__main__":
     for arg in ("reference", "capture", "data", "groups", "batch"):
         parser.add_argument("--" + arg, type=Path, required=True)
     parser.add_argument("--capture-only", action="store_true")
+    parser.add_argument("--previous", type=Path, help="optional prior candidate with feedback")
     parser.add_argument("--repeat", action="store_true")
-    parser.add_argument("--arm", choices=["original", "candidate"], help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--arm", choices=["original", "previous", "candidate"], help=argparse.SUPPRESS
+    )
     parser.add_argument("--scratch", type=Path, help=argparse.SUPPRESS)
     options = parser.parse_args()
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))

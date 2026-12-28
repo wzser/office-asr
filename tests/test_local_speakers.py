@@ -83,6 +83,115 @@ class VoiceTests(unittest.TestCase):
         self.assertEqual(self.resolve([B], context=dict(CTX, start_ms=4200)), [1])
         self.assertEqual(self.resolve([[0.707, 0.707, 0]]), [0])
 
+    def confirm(self, groups):
+        sync = SpeakerSync(self.path, "key", "ep", "svc", "room")
+        sync.observe(self.bank.generation)
+        self.assertTrue(
+            sync.accept(
+                sync.prepare("key", "ep"),
+                {
+                    "v": 1,
+                    "endpoint_id": "ep",
+                    "revision": "1",
+                    "enabled": True,
+                    "unchanged": False,
+                    "groups": groups,
+                },
+            )
+        )
+        return dict(CTX, session=sync.session)
+
+    def test_low_top_two_scores_do_not_starve_a_real_visitor(self):
+        visitor = [0.42, 0.40, np.sqrt(1 - 0.42**2 - 0.40**2)]
+        ctx = self.confirm({"spk_0": "a", "spk_1": "b"})
+        ids, learned, _ = self.bank.resolve([visitor], [4], [sentence(0, 0, 4000)], {0}, set(), ctx)
+        self.assertEqual(ids, [2])
+        self.assertEqual(learned, [True])
+        self.assertEqual(self.bank.allocations, 1)
+        self.assertEqual(self.resolve([visitor], context=dict(ctx, start_ms=5200)), [2])
+        self.assertEqual([r["hits"] for r in self.bank.summary()], [2, 2, 2])
+        # Equivalent duration with poor audio or insufficient core evidence still freezes.
+        for sec, good, learnable in ((1.4, {0}, {0}), (4, set(), {0}), (4, {0}, set())):
+            _, updated, _ = self.bank.resolve(
+                [[-1, 0, 0]], [sec], [sentence(0)], good, set(), ctx, learnable
+            )
+            self.assertFalse(updated[0])
+        self.assertEqual(self.bank.allocations, 1)
+
+    def test_low_margin_visitor_enters_a_full_unclaimed_pool(self):
+        basis = np.eye(66)
+        self.bank = self.legacy(basis[:65].tolist())
+        ctx = self.confirm({"spk_0": "claimed"})
+        visitor = 0.42 * basis[1] + 0.40 * basis[2] + np.sqrt(1 - 0.42**2 - 0.40**2) * basis[65]
+        # Row 0 is confirmed, row 1 just spoke. Evict an untouched row.
+        self.assertEqual(self.resolve([basis[1], visitor], context=ctx, seconds=4), [1, 65])
+        active = {row["id"] for row in self.bank.summary()}
+        self.assertEqual(len(active), 65)
+        self.assertTrue({0, 1, 65} <= active)
+        self.assertNotIn(2, active)
+
+    def test_a_clear_single_center_can_learn_at_the_new_margin(self):
+        a, b = [0.8, 0.6, 0], [0.75, 0, np.sqrt(1 - 0.75**2)]
+        self.bank = self.legacy([a, b])
+        ctx = self.confirm({"spk_0": "a", "spk_1": "a"})
+        ids, updated, _ = self.bank.resolve([A], [3], [sentence(0)], {0}, set(), ctx)
+        self.assertEqual(ids, [0])
+        self.assertEqual(updated, [True])
+        self.assertEqual([r["hits"] for r in self.bank.summary()], [3, 2])
+        np.testing.assert_allclose(self.bank.speakers[1]["center"], b)
+
+    def test_gray_match_requires_independent_support_and_no_confirmed_competitor(self):
+        probe = [0.54, 0.1, np.sqrt(1 - 0.54**2 - 0.1**2)]
+        ctx = self.confirm({"spk_0": "a"})
+        self.assertEqual(self.resolve([probe], context=ctx), [0])
+        self.assertEqual(self.resolve([probe], context=dict(ctx, start_ms=4100)), [0])
+        ctx = self.confirm({})
+        self.assertEqual(self.resolve([probe], context=ctx), [0])
+        self.assertEqual(self.resolve([probe], context=dict(ctx, start_ms=20000)), [0])
+        self.assertEqual(self.resolve([probe], context=dict(ctx, start_ms=23200)), [2])
+        self.assertEqual(self.bank.allocations, 1)
+
+    def test_strong_unclaimed_interruption_cannot_be_pulled_back_by_a_near_tie(self):
+        # Direct continuity .76, competing scores .80 vs .76. No raw center
+        # may learn from this close call, however long the interruption is.
+        a, b = [0.76, np.sqrt(1 - 0.76**2), 0], [0.80, 0, 0.60]
+        self.bank = self.legacy([a, b])
+        for groups in ({"spk_0": "a"}, {}, {"spk_1": "b"}, {"spk_0": "a", "spk_1": "b"}):
+            ctx = self.confirm(groups)
+            self.assertEqual(self.resolve([a], context=ctx, seconds=1.8), [0])
+            before = self.path.read_bytes()
+            ids, updated, _ = self.bank.resolve(
+                [A], [10], [sentence(0, 0, 10000)], {0}, set(), dict(ctx, start_ms=4100)
+            )
+            self.assertEqual(ids, [1])
+            self.assertFalse(updated[0])
+            self.assertEqual(self.path.read_bytes(), before)
+            self.assertEqual(self.resolve([a, A], context=ctx, seconds=1.8), [0, 1])
+        # Even a weak utterance cannot bridge a claimed-to-unclaimed match
+        # above the match threshold but below the high confidence threshold.
+        a, b = [0.64, np.sqrt(1 - 0.64**2), 0], [0.68, 0, np.sqrt(1 - 0.68**2)]
+        self.bank = self.legacy([a, b])
+        ctx = self.confirm({"spk_0": "a"})
+        self.assertEqual(self.resolve([a], context=ctx, seconds=1.8), [0])
+        self.assertEqual(self.resolve([A], context=dict(ctx, start_ms=4100), seconds=0.5), [1])
+
+    def test_continuity_checks_score_of_id_actually_selected(self):
+        a, b = [0.52, np.sqrt(1 - 0.52**2), 0], [0.68, 0, np.sqrt(1 - 0.68**2)]
+        self.bank = self.legacy([a, b])
+        ctx = self.confirm({"spk_0": "g", "spk_1": "g"})
+        self.assertEqual(self.resolve([a], seconds=1.8, context=ctx), [0])
+        self.assertEqual(self.resolve([A], good=set(), context=dict(ctx, start_ms=4100)), [0])
+        self.assertIsNone(self.bank.previous)
+
+    def test_center_norm_is_independent_of_legacy_scale(self):
+        self.bank = self.legacy([[20.0, 0.0, 0.0], [0.0, 0.04, 0.0]])
+        np.testing.assert_allclose([r["center"] for r in self.bank.speakers], [A, B])
+        row = self.bank.speakers[0]
+        row["center"] *= 20
+        self.bank._learn(row, np.array([8.0, 0.0, 6.0]), 3.0)
+        expected = np.array([32.4, 0.0, 1.8])
+        np.testing.assert_allclose(row["center"], expected / np.linalg.norm(expected))
+
     def test_noise_short_overlap_do_not_learn_or_allocate(self):
         before = self.path.read_bytes()
         for kw in ({"seconds": 0.2}, {"good": set()}, {"blocked": {0, 1}}):
@@ -129,7 +238,7 @@ class VoiceTests(unittest.TestCase):
         with concurrent.futures.ThreadPoolExecutor(2) as pool:
             one, two = pool.map(add, [self.bank, other])
         self.assertEqual(one, two)
-        self.assertGreater(one, 64)
+        self.assertEqual(one, 64)
         self.assertEqual(len(self.bank.summary()), 65)
         # No capture context on an older client. Still protect the claimed row.
         self.bank.assign([first])
@@ -185,7 +294,7 @@ class VoiceTests(unittest.TestCase):
         before = self.path.read_bytes()
         for x, seconds, good in (
             ([0.7, 0.705, 0], 4, {0}),
-            ([0.4, 0.4, 0.83], 3, {0}),
+            ([0.5, 0.5, 0.70], 3, {0}),
             ([0.8, 0.3, 0], 1.4, {0}),
             ([0.95, 0.1, 0], 6, set()),
         ):
@@ -211,10 +320,25 @@ class VoiceTests(unittest.TestCase):
             else:
                 self.path.write_bytes(value)
             sid = self.resolve([A])[0]
-            self.assertGreater(sid, 2**63)
+            self.assertTrue(10000 <= sid <= (len(ids) + 1) * 1000002)
             self.assertNotIn(sid, ids)
             ids.add(sid)
         self.assertEqual(len(list(self.path.parent.glob("bank.json.isolated-*"))), 3)
+
+    def test_daily_increments_and_high_water_survive_restore_and_reset(self):
+        snapshot = self.path.read_bytes()
+        self.assertEqual(self.resolve([C]), [2])
+        self.assertEqual(self.resolve([[-1, 0, 0]]), [3])
+        self.path.write_bytes(snapshot)
+        self.bank = SpeakerBank(self.path)
+        self.assertEqual(self.resolve([C]), [4])
+        self.bank.reset()
+        sid = self.resolve([A])[0]
+        self.assertTrue(10005 <= sid <= 1000004)
+        self.assertEqual(self.resolve([B]), [sid + 1])
+        self.path.unlink()
+        self.bank = SpeakerBank(self.path)
+        self.assertGreaterEqual(self.resolve([C])[0], sid + 2 + 10000)
 
     def test_no_transitive_clustering_or_small_speaker_absorption(self):
         cluster = ThresholdCluster(max_num_spks=1)
@@ -233,6 +357,29 @@ class VoiceTests(unittest.TestCase):
         windows[-1] = [0.34, 0.0, 0.94]
         self.assertEqual(len(set(cluster(windows))), 1)
         self.assertEqual(cluster.unstable, {0})
+
+    def test_isolated_transition_is_excluded_from_the_training_vector(self):
+        cluster = ThresholdCluster(evidence=self.bank.evidence)
+        windows = np.array([A] * 12 + [[0.34, 0.0, 0.94]])
+        self.assertEqual(len(set(cluster(windows))), 1)
+        self.assertFalse(cluster.unstable)
+        ids, updated, _ = self.bank.resolve(
+            [windows.mean(0)],
+            [20],
+            [sentence(0)],
+            {0},
+            set(),
+            CTX,
+            learning_centers=cluster.learning_centers,
+        )
+        self.assertEqual(ids, [0])
+        self.assertTrue(updated[0])
+        np.testing.assert_allclose(self.bank.speakers[0]["center"], A)
+        # A clean core that disagrees on the winning raw ID cannot train either sibling.
+        _, updated, _ = self.bank.resolve(
+            [A], [20], [sentence(0)], {0}, set(), CTX, learning_centers={0: np.asarray(B)}
+        )
+        self.assertFalse(updated[0])
 
     def test_explicit_migration_and_stale_high_water(self):
         old = {"next_id": 211, "speakers": [{"id": i, "center": A, "weight": 5} for i in range(60)]}
@@ -281,11 +428,37 @@ class PickupTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "clip.wav"
             sf.write(str(path), x, 16000)
-            _, blocked, good, _ = inspect_audio(
+            seconds, blocked, good, _ = inspect_audio(
                 path, [sentence(0, 300, 2100), sentence(1, 1900, 3000)], 2
             )
+            np.testing.assert_allclose(seconds, [1.6, 0.9])
+            self.assertFalse(blocked)
+            self.assertEqual(good, {0, 1})
+            seconds, blocked, good, _ = inspect_audio(path, [sentence(0), sentence(1)], 2)
             self.assertEqual(blocked, {0, 1})
             self.assertFalse(good)
+            self.assertFalse(seconds.any())
+
+    def test_quiet_answer_clipping_and_ten_ms_overlap_only_cost_the_bad_time(self):
+        import soundfile as sf
+
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "clip.wav"
+            x = np.zeros(26 * 16000)
+            x[: 21 * 16000] = np.random.default_rng(8).normal(0, 0.06, 21 * 16000)
+            x[22 * 16000 : 23 * 16000] = 1
+            sf.write(path, x, 16000)
+            rows = [
+                sentence(0, 0, 20000),
+                sentence(1, 19990, 21000),
+                sentence(0, 21000, 22000),
+                sentence(0, 22000, 23000),
+            ]
+            seconds, blocked, good, learnable = inspect_audio(path, rows, 2)
+            np.testing.assert_allclose(seconds, [19.99, 1.0])
+            self.assertFalse(blocked)
+            self.assertEqual(good, {0, 1})
+            self.assertIn(0, learnable)
 
     def test_hard_cut_tail_and_frame_clock(self):
         cap = Capture(

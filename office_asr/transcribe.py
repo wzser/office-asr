@@ -134,7 +134,14 @@ class Transcriber:
             seconds, blocked, good, learnable = inspect_audio(path, raw, len(centers))
             learnable -= self.model.cb_model.unstable
             ids, updated, generation = self.bank.resolve(
-                centers, seconds, raw, good, blocked, context, learnable
+                centers,
+                seconds,
+                raw,
+                good,
+                blocked,
+                context,
+                learnable,
+                learning_centers=getattr(self.model.cb_model, "learning_centers", None),
             )
         self.frozen_sentences = sum(
             not (0 <= s.get("spk", -1) < len(updated) and updated[s["spk"]]) for s in raw

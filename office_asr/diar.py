@@ -42,6 +42,7 @@ class ThresholdCluster:
         self.max_num_spks = int(max_num_spks)
         self.evidence = evidence
         self.unstable = set()
+        self.learning_centers = {}
 
     def __call__(self, X, oracle_num=None, **params):
         from sklearn.cluster import AgglomerativeClustering
@@ -52,6 +53,7 @@ class ThresholdCluster:
         X = np.asarray(X, dtype=np.float64)
         n = X.shape[0]
         self.unstable = set()
+        self.learning_centers = {}
         if n == 0:
             return np.zeros(0, dtype=int)
         Xn = X / (np.linalg.norm(X, axis=1, keepdims=True) + 1e-9)
@@ -78,18 +80,19 @@ class ThresholdCluster:
         labels = self._merge_centers(Xn, labels)
         # FunASR correct_labels reindexes by first appearance.
         for k, label in enumerate(dict.fromkeys(labels.tolist())):
-            members = Xn[labels == label]
+            mask = labels == label
+            # An absorbed boundary window can help attribute a sentence but
+            # must never enter the training vector of another raw center.
+            source, sizes = np.unique(original[mask], return_counts=True)
+            dominant = source[np.argmax(sizes)]
+            members = Xn[mask & (original == dominant)]
             mean = members.mean(axis=0)
             scores = members @ mean / max(np.linalg.norm(mean), 1e-9)
-            # A boundary absorbed for sentence attribution must not train a
-            # voiceprint with a mixture of the two original cluster centers.
-            if (
-                len(members) < 2
-                or scores.min() < 0.50
-                or scores.mean() < 0.70
-                or len(set(original[labels == label])) > 1
-            ):
+            core = scores >= 0.50
+            if core.sum() < max(2, 0.8 * mask.sum()) or scores[core].mean() < 0.70:
                 self.unstable.add(k)
+            elif core.sum() < mask.sum():
+                self.learning_centers[k] = members[core].mean(axis=0)
         return labels
 
     @staticmethod

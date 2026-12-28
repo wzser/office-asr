@@ -1,4 +1,5 @@
-# Both processes use the same locally built immutable image and shared bank directory.
+# Both processes must run with the same numeric UID. The atomic feedback file
+# /data/speaker_bank.json.feedback is private (0600) even on the shared mount.
 x-image: &image
   image: ${DEVICE_IMAGE:?set the reviewed local image}
   pull_policy: never

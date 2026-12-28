@@ -34,24 +34,39 @@ def levels(audio, rate=16000):
 
 
 def inspect_audio(path, sentences, count):
-    """Return per-cluster usable seconds and hard overlap exclusions."""
+    """Count usable, singly covered audio. A bad sentence only costs its own time."""
     seconds = np.zeros(count)
-    blocked = set()
-    spans = []
-    last_end = -1
-    last_k = None
-    for row in sentences:
+    events = []
+    invalid = set()
+    for i, row in enumerate(sentences):
         k = row.get("spk", -1)
         a, b = row.get("start", 0), row.get("end", 0)
-        if not 0 <= k < count or not 0 <= a < b:
-            blocked.add(k)
+        if not 0 <= a < b:
+            invalid.add(k)
             continue
-        if a < last_end:
-            blocked.update((k, last_k))
-        if b > last_end:
-            last_k, last_end = k, b
-        spans.append((a, b, k))
-        seconds[k] += (b - a) / 1000
+        # Include unknown speakers in the sweep so they also veto overlapping time.
+        events.extend(((a, 1, i), (b, 0, i)))
+    active = set()
+    end = 0
+    spans = []
+    overlapped = set()
+    for t, opening, i in sorted(events):
+        if t > end and len(active) == 1:
+            j = next(iter(active))
+            k = sentences[j].get("spk", -1)
+            if 0 <= k < count:
+                spans.append((end, t, k))
+        if opening:
+            if active:
+                overlapped.add(i)
+                # All but the first participant have already been marked when entering.
+                if len(active) == 1:
+                    overlapped.add(next(iter(active)))
+            active.add(i)
+        else:
+            active.remove(i)
+        end = t
+    blocked = invalid | {sentences[j].get("spk", -1) for j in overlapped}
     try:
         import soundfile as sf
 
@@ -61,16 +76,19 @@ def inspect_audio(path, sentences, count):
         stats = levels(x, rate)
     except (OSError, ValueError, RuntimeError):
         return seconds, blocked, set(), set()
-    if not stats["usable"]:
+    if stats.get("speech_dbfs", -120) < -48 or stats.get("contrast_db", 0) < 12:
         return seconds, blocked, set(), set()
-    good = set(range(count)) - blocked
+    floor = 10 ** (max(-52, stats["floor_dbfs"] + 8) / 10)
     for a, b, k in spans:
         clip = x[int(a * rate / 1000) : int(b * rate / 1000)]
         if (
             not len(clip)
             or b > len(x) * 1000 / rate + 100
             or np.mean(np.abs(clip) >= 0.995) >= 0.002
-            or np.mean(clip**2) < 10 ** (max(-52, stats["floor_dbfs"] + 8) / 10)
+            or np.mean(clip**2) < floor
         ):
-            good.discard(k)
-    return seconds, blocked, good, good.copy() if stats["learnable"] else set()
+            continue
+        seconds[k] += len(clip) / rate
+    good = set(np.flatnonzero(seconds > 0))
+    tail = stats["tail_db"]
+    return seconds, blocked - good, good, good.copy() if tail is None or tail <= -12 else set()

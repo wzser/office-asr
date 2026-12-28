@@ -1,6 +1,8 @@
 """Protocol and production path tests. All identities, audio and receipts synthetic."""
 
 import json
+import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -52,6 +54,10 @@ class SyncTest(unittest.TestCase):
         groups = {"spk_22": "gA", "spk_13": "gA"}
         self.assertTrue(self.sync.accept(self.ticket, reply(groups)))
         self.assertEqual(self.groups(), groups)
+        if os.name == "posix":
+            metadata = Path(self.sync.path).stat()
+            self.assertEqual(stat.S_IMODE(metadata.st_mode), 0o600)
+            self.assertEqual(metadata.st_uid, os.geteuid())
         self.assertFalse(self.sync.accept(self.ticket, reply({}, "9")))
         self.assertTrue(self.sync.accept(self.ticket, reply({"spk_22": "gB"}, "0013")))
         self.assertEqual(self.groups(), {"spk_22": "gB"})
@@ -314,21 +320,49 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(p._sync_retry_at, 0)
         self.assertEqual(p.queue.item("unit")["status"], "failed")
 
-    def test_legacy_retry_preserves_same_samples_and_does_not_retry_plain(self):
+    def test_legacy_retry_preserves_samples_then_falls_back_to_text(self):
+        sample = {"speaker": "spk_22", "sample_sha256": "a" * 64, "audio_base64": "dGVzdA=="}
+        for rejection, final in ((400, 200), (413, 200), (400, 400)):
+            uid = f"sample-{rejection}-{final}"
+            p = self.pusher()
+            self.archive(p, uid)
+            responses = [
+                self.response(code, uid=uid, sync=reply({"x": "bad"}))
+                for code in (400, rejection, final)
+            ]
+            with (
+                self.subTest(rejection=rejection, final=final),
+                patch.object(p, "_attach_speaker_samples", return_value=([sample], [], [], [])),
+                patch.object(p, "_send_wire_bytes", side_effect=responses) as send,
+                self.assertLogs("office_asr.push", level="WARNING"),
+            ):
+                self.assertTrue(p.pump_once())
+                first, second, plain = [json.loads(c.args[1]) for c in send.call_args_list]
+                self.assertEqual(first.pop("speaker_sync"), {"v": 1})
+                self.assertEqual(first, second)
+                self.assertEqual(second.pop("speaker_samples"), [sample])
+                self.assertEqual(second, plain)
+                self.assertEqual(plain["external_uid"], uid)
+                self.assertEqual(p._sync_retry_at, 0)
+                self.assertEqual(feedback_for(self.path, self.generation, p.sync.session), {})
+                self.assertEqual(p.queue.item(uid)["status"], "acked" if final == 200 else "failed")
+
+    def test_conflict_does_not_fallback_ack_or_change_sync(self):
         p = self.pusher()
         self.archive(p)
-        sample = {"speaker": "spk_22", "sample_sha256": "a" * 64, "audio_base64": "dGVzdA=="}
         with (
-            patch.object(p, "_attach_speaker_samples", return_value=([sample], [], [], [])),
-            patch.object(p, "_send_wire_bytes", return_value=self.response(400)) as send,
-            self.assertLogs("office_asr.push", level="ERROR"),
+            patch.object(
+                p, "_send_wire_bytes", return_value=self.response(409, reply({"x": "y"}))
+            ) as send,
+            self.assertLogs("office_asr.push", level="ERROR") as logs,
         ):
-            self.assertTrue(p.pump_once())
-        first, second = [json.loads(c.args[1]) for c in send.call_args_list]
-        self.assertEqual(first.pop("speaker_sync"), {"v": 1})
-        self.assertEqual(first, second)
-        self.assertEqual(second["speaker_samples"], [sample])
-        self.assertEqual(p.queue.item("unit")["status"], "failed")
+            self.assertFalse(p.pump_once())
+        send.assert_called_once()
+        self.assertEqual(json.loads(send.call_args.args[1])["speaker_sync"], {"v": 1})
+        self.assertIn("409", " ".join(logs.output))
+        self.assertEqual(p.queue.item("unit")["status"], "pending")
+        self.assertEqual(p._sync_retry_at, 0)
+        self.assertEqual(feedback_for(self.path, self.generation, p.sync.session), {})
 
     def test_no_room_for_sync_keeps_full_payload_and_sample_contract(self):
         from office_asr.push import _serialize_wire_bytes
